@@ -15,7 +15,7 @@ A [MindRoom](https://github.com/mindroom-ai/mindroom) hook plugin that audits an
 - **Opt-in per agent:** only agents listed in `agents:` are audited; teams and non-human turns are skipped.
 - **Checks real tool activity:** inspects recorded tool calls and shared file names rather than taking the agent's prose at face value.
 - **One targeted follow-up:** tags the agent once in the same thread, quotes the start of the audited reply, and skips audit-triggered turns to prevent loops.
-- **Configurable checks and backends:** ships with a `research` check on OpenAI Decisions by default, and supports custom checks, **System One JEV** (`typesafe`), or any MindRoom `llm` model alias.
+- **Configurable checks and backends:** ships with a `research` check, supports custom checks, and can use OpenAI Decisions, **System One JEV** (`typesafe`), or a MindRoom `llm` backend.
 
 ```text
 @research — response audit flagged the following for review:
@@ -32,26 +32,29 @@ mindroom plugins install response-audit-plugin
 Add to `config.yaml`:
 
 ```yaml
+judgments:
+  audit:
+    provider: openai_decisions  # needs OPENAI_API_KEY or the dashboard's OpenAI credential
+    timeout_seconds: 5
 plugins:
   - path: plugins/response-audit-plugin
     settings:
       agents: [research]
-      judgment:
-        provider: openai_decisions  # default; needs OPENAI_API_KEY (or use typesafe / llm)
-        timeout_seconds: 5
+      judgment: audit
 ```
 
 No agent tools are needed; this plugin is hooks-only. `agents` defaults to `[]`, so nothing is audited until you add agent names.
 
 Update later with `mindroom plugins update response-audit-plugin`.
-Needs MindRoom v2026.10.258 or later.
+Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
 
 ## Settings
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `agents` | `[]` | Agent names to audit (up to 100). Teams are excluded. |
-| `judgment` | `openai_decisions`, threshold `0.8`, timeout `5 s` | MindRoom [judgment backend](https://docs.mindroom.chat/configuration/threads/#judgment-backends): `openai_decisions` (`OPENAI_API_KEY`), `typesafe` (System One JEV; `TYPESAFE_API_KEY`), or `llm` (a model alias from `models:`). |
+| `judgment` | `judgments.default` | Optional alias under top-level [`judgments:`](https://docs.mindroom.chat/configuration/threads/#judgment-backends). `"disabled"` is rejected. An unknown alias or missing default skips the audit; there is no implicit OpenAI fallback. |
+| `threshold` | `0.8` | Minimum probability for `openai_decisions` and `typesafe`; ignored by `llm`. |
 | `checks` | `[research]` | 1 to 8 checks (`id`, `instructions`, optional `when_true` / `when_false`, `feedback`). Setting `checks` replaces the default `research` check. |
 
 See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend options, upgrade notes, and benchmarks.
@@ -62,7 +65,7 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 1. When an enabled agent receives a person's prompt (skipping teams, other agents, and audit-triggered follow-ups), `begin-response-audit` begins capturing the turn without modifying its prompt.
 2. `record-audit-tool` records each completed tool call's name, arguments, result, and status (`succeeded`, `failed`, or `blocked`).
 3. If the reply is cancelled or fails, `discard-response-audit` drops the capture.
-4. After a non-empty AI reply is delivered, `audit-response` serializes the request, reply, recorded tool calls, and non-audio room-scoped shared file names, claims `(agent, room, response_event_id)` in a local SQLite ledger (`audit-attempts.sqlite3`) so each reply is audited at most once across replays and restarts, and runs each check sequentially.
+4. After a non-empty AI reply is delivered, `audit-response` serializes the request, reply, recorded tool calls, and non-audio room-scoped shared file names, resolves the backend, claims `(agent, room, response_event_id)` in a local SQLite ledger (`audit-attempts.sqlite3`) so each reply is audited at most once across replays and restarts, and runs each check sequentially.
 5. When all configured checks finish within the 30-second hook deadline and at least one flags a violation, the plugin posts one combined follow-up in the same thread mentioning `@<agent>`, quoting up to 80 characters of the audited reply, and attaching `com.mindroom.response_audit` metadata (`response_event_id`, `checks`). If later checks exhaust the hook deadline, no follow-up is posted.
 
 </details>
@@ -73,7 +76,7 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
 - **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` import internal MindRoom helpers outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`), so `mindroom plugins check` warns about them; re-run it after upgrades.
+- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` import internal MindRoom helpers outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`), so `mindroom plugins check` warns about them; re-run it after upgrades.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 

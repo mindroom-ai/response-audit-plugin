@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from typing import Annotated
 
-from mindroom.config.judgment import JudgmentConfig, OpenAIDecisionsJudgmentConfig
+from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentRequest, build_judgment_request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Name = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")]
 
@@ -63,11 +63,18 @@ class AuditSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     agents: list[Name] = Field(default_factory=list, max_length=100)
-    # The evaluated backend; slow periods exceed the 1.5-second judgment default, and a timeout gives no finding.
-    judgment: JudgmentConfig = Field(
-        default_factory=lambda: OpenAIDecisionsJudgmentConfig(provider="openai_decisions", timeout_seconds=5.0)
-    )
+    judgment: JudgmentAlias | None = None
+    threshold: JudgmentThreshold = 0.8
     checks: tuple[AuditCheck, ...] = Field(default=DEFAULT_CHECKS, min_length=1, max_length=8)
+
+    @field_validator("judgment")
+    @classmethod
+    def validate_judgment(cls, value: str | None) -> str | None:
+        """Trim the backend alias and reject the opt-out sentinel."""
+        alias = None if value is None else value.strip()
+        return reject_disabled_judgment(
+            alias, message="Disable the plugin or hook instead of setting judgment to 'disabled'"
+        )
 
     @model_validator(mode="after")
     def unique_checks(self) -> AuditSettings:

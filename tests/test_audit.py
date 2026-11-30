@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks import (
@@ -68,7 +69,10 @@ def turn(tmp_path, monkeypatch):
         plugin_name="response-audit",
         settings=settings,
         config=Config.model_validate(
-            {"agents": {"research": {"display_name": "Research"}, "other": {"display_name": "Other"}}}
+            {
+                "agents": {"research": {"display_name": "Research"}, "other": {"display_name": "Other"}},
+                "judgments": {"default": {"provider": "openai_decisions", "timeout_seconds": 5.0}},
+            }
         ),
         runtime_paths=resolve_runtime_paths(
             config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env={}
@@ -152,8 +156,41 @@ async def test_records_evidence_and_posts_one_combined_same_thread_followup(turn
     assert sent.args[2] == "$thread"
     assert sent.kwargs["trigger_dispatch"] is True
     assert factory.call_args.args[0].provider == "openai_decisions"
-    assert factory.call_args.args[0].threshold == 0.8
-    assert factory.call_args.args[0].timeout_seconds == 5
+    assert factory.call_args.args[0].timeout_seconds == 5.0
+    assert factory.call_args.kwargs["threshold"] == 0.8
+
+
+@pytest.mark.asyncio
+async def test_named_judgment_takes_precedence_over_default(turn):
+    start, end, _, factory = turn
+    start.config.judgments["audit"] = start.config.judgments["default"].model_copy(update={"timeout_seconds": 7.0})
+    start.settings["judgment"] = " audit "
+    await hooks.begin_audit(start)
+    await hooks.audit_response(end)
+    assert factory.call_args.args[0].timeout_seconds == 7.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("alias", "reason"), [("missing", "unknown_judgment"), (None, "missing_default_judgment")])
+async def test_unresolved_judgment_skips_without_claiming_response(turn, alias, reason):
+    start, end, _, factory = turn
+    judgments = start.config.judgments
+    judgments["audit"] = judgments["default"]
+    if alias is None:
+        del judgments["default"]
+    else:
+        start.settings["judgment"] = alias
+    await hooks.begin_audit(start)
+    await hooks.audit_response(end)
+    factory.assert_not_called()
+    end.message_sender.assert_not_awaited()
+    end.logger.warning.assert_called_once_with("response_audit_skipped", reason=reason, judgment=alias)
+
+    # A replay of the same response can be audited after its backend is configured.
+    start.settings["judgment"] = "audit"
+    await hooks.begin_audit(start)
+    await hooks.audit_response(end)
+    end.message_sender.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -301,7 +338,8 @@ async def test_findings_from_several_checks_share_one_followup(turn):
 async def test_custom_check_and_llm_backend(turn):
     start, end, calls, factory = turn
     start.settings.update(
-        judgment={"provider": "llm", "model": "cheap"},
+        judgment="audit",
+        threshold=0.9,
         checks=[
             {
                 "id": "units",
@@ -314,6 +352,7 @@ async def test_custom_check_and_llm_backend(turn):
         {
             "agents": {"research": {"display_name": "Research"}},
             "models": {"cheap": {"provider": "synthetic", "id": "test"}},
+            "judgments": {"audit": {"provider": "llm", "model": "cheap"}},
         }
     )
     await hooks.begin_audit(start)
@@ -323,6 +362,7 @@ async def test_custom_check_and_llm_backend(turn):
     assert calls[0]["question"]["criteria"]["true"] == generic
     assert calls[0]["question"]["criteria"]["false"] == "No clear violation, not applicable, or insufficient evidence."
     assert factory.call_args.args[0].provider == "llm"
+    assert factory.call_args.kwargs["threshold"] == 0.9
     assert "Add the measurement units." in end.message_sender.call_args.args[1]
 
 
@@ -436,6 +476,10 @@ async def test_backend_exception_and_cancellation_never_post(turn):
         {"agents": [""]},
         {"checks": [{"id": "x", "instructions": "Check", "feedback": "Fix"}] * 2},
         {"source_tools": ["search_data"]},
+        {"judgment": {"provider": "openai_decisions"}},
+        {"threshold": -0.01},
+        {"threshold": 1.01},
+        {"threshold": float("nan")},
     ],
 )
 def test_settings_reject_ambiguous_values(settings):
@@ -443,8 +487,15 @@ def test_settings_reject_ambiguous_values(settings):
         hooks.AuditSettings.model_validate(settings)
 
 
+@pytest.mark.parametrize("alias", ["disabled", " disabled "])
+def test_judgment_cannot_be_disabled(alias):
+    with pytest.raises(ValidationError, match="Disable the plugin or hook instead of setting judgment to 'disabled'"):
+        hooks.AuditSettings.model_validate({"judgment": alias})
+
+
 @pytest.mark.asyncio
-async def test_real_typesafe_adapter_uses_audit_questions_and_probability(turn, monkeypatch):
+@pytest.mark.parametrize(("probability", "posts"), [(0.89, False), (0.9, True)])
+async def test_real_typesafe_adapter_uses_audit_questions_and_probability(turn, monkeypatch, probability, posts):
     """Exercise the shared backend contract without a real network request."""
     import httpx
     from mindroom.judgment import evaluator
@@ -461,7 +512,7 @@ async def test_real_typesafe_adapter_uses_audit_questions_and_probability(turn, 
             200,
             json={
                 "model": payload["model"],
-                "answers": {check_id: {"type": "noul", "noul": 0.97}},
+                "answers": {check_id: {"type": "noul", "noul": probability}},
                 "usage": {"input_tokens": 100, "output_tokens": 10},
             },
         )
@@ -470,13 +521,18 @@ async def test_real_typesafe_adapter_uses_audit_questions_and_probability(turn, 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(**{**kwargs, "transport": transport}))
     monkeypatch.setattr(hooks, "create_judgment_evaluator", evaluator.create_judgment_evaluator)
-    start.settings["judgment"] = {"provider": "typesafe", "threshold": 0.9}
+    start.config.judgments["audit"] = TypeSafeJudgmentConfig(provider="typesafe")
+    start.settings.update(judgment="audit", threshold=0.9)
     paths = replace(start.runtime_paths, process_env={"TYPESAFE_API_KEY": "synthetic-key"})
     start.runtime_paths = end.runtime_paths = paths
     await hooks.begin_audit(start)
     await hooks.audit_response(end)
     assert len(wire_requests) == 1
-    assert "- research: " in end.message_sender.call_args.args[1]
+    assert wire_requests[0]["questions"].keys() == {"research"}
+    if posts:
+        assert "- research: " in end.message_sender.call_args.args[1]
+    else:
+        end.message_sender.assert_not_awaited()
 
 
 def test_plugin_loads_through_mindroom_contract():
@@ -485,6 +541,7 @@ def test_plugin_loads_through_mindroom_contract():
 
     result = check_plugin(ROOT)
     assert result.name == "response-audit"
+    assert json.loads((ROOT / "mindroom.plugin.json").read_text())["mindroom_plugin_api"] == "1.43"
     assert result.hook_names == (
         "audit-response",
         "begin-response-audit",

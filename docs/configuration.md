@@ -2,6 +2,8 @@
 
 [Back to README](../README.md)
 
+Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+
 ## Default Check
 
 | Check | What it flags |
@@ -19,11 +21,14 @@ Each check asks whether a specific actionable problem is present; a positive jud
 Without `when_true` and `when_false`, the judge answers whether a clear, actionable violation is supported by the evidence.
 The judge does not generate correction prose.
 
+Using the `audit` backend from the [quick start](../README.md#quick-start):
+
 ```yaml
 plugins:
   - path: plugins/response-audit-plugin
     settings:
       agents: [research]
+      judgment: audit
       checks:
         - id: units
           instructions: >-
@@ -35,7 +40,8 @@ plugins:
 | Setting | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `agents` | list of names | `[]` | Agents enabled for audits; maximum 100 |
-| `judgment` | object | OpenAI Decisions, threshold `0.8`, timeout `5` seconds | Existing MindRoom [judgment configuration](https://docs.mindroom.chat/configuration/threads/#judgment-backends) |
+| `judgment` | alias string (optional) | `judgments.default` | Alias under top-level [`judgments:`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `"disabled"` is rejected |
+| `threshold` | number from 0 to 1 | `0.8` | Minimum probability for `openai_decisions` and `typesafe`; ignored by `llm` |
 | `checks` | list | The `research` check | Between 1 and 8 checks, with unique IDs |
 | `checks[].id` | string | Required | Check identifier, 1–100 letters, digits, underscores or hyphens |
 | `checks[].instructions` | string | Required | Violation question, 1–2,000 characters |
@@ -44,30 +50,61 @@ plugins:
 | `checks[].feedback` | string | Required | Correction guidance, 1–500 characters |
 
 Unknown settings are rejected when hooks validate their configuration.
-When upgrading from a version with the `citations` and `source_use` checks, remove `source_tools` and any `requires_source_tools` from the plugin settings, or every audit fails validation.
-When upgrading from `response-audit-jev-plugin`, install `response-audit-plugin` and update the `path:` in `config.yaml`; the old checkout and the old state directory, `mindroom_data/plugins/response-audit-jev/`, can be deleted, since the plugin now keeps its state in `mindroom_data/plugins/response-audit/`.
-Versions before the rename defaulted to System One JEV; use the `typesafe` setting below to keep it.
 Agent names accept 1–100 letters, digits, underscores or hyphens.
 Changing check settings takes effect through MindRoom's normal plugin config reload.
-The default OpenAI Decisions backend uses the instance's OpenAI API key, from `OPENAI_API_KEY` or the dashboard.
-Its 5-second timeout is the shortest the evaluation used: slow periods exceed MindRoom's 1.5-second judgment default, and a timeout produces no finding.
-A `judgment` setting replaces the whole default, so keep `timeout_seconds: 5` when changing OpenAI Decisions fields such as `threshold` or `credentials_service`.
-Instances whose OpenAI credential is a proxy key need `credentials_service` (MindRoom v2026.10.222 or newer) pointing at a real OpenAI key, as the judgment configuration docs describe.
-To use System One JEV, set `judgment: {provider: typesafe, threshold: 0.9}` and provide a `TYPESAFE_API_KEY`.
-To use an LLM, replace `judgment` with an existing alias under `models`:
+
+## Judgment Backends
+
+Omit `settings.judgment` to inherit `judgments.default`.
+An unknown alias or an omitted alias with no `judgments.default` logs a warning and skips the audit without claiming the response in SQLite.
+There is no implicit OpenAI fallback. To stop auditing, disable the plugin or hook rather than setting `judgment: disabled`.
+
+The OpenAI Decisions backend shown in the [quick start](../README.md#quick-start) uses the instance's OpenAI API key, from `OPENAI_API_KEY` or the dashboard.
+The example sets `timeout_seconds: 5` because slow periods can exceed MindRoom's 1.5-second probability backend default, and a timeout produces no finding.
+If the instance's OpenAI credential is a proxy key, set `credentials_service` on the backend to point at a real OpenAI key.
+
+To use System One JEV, configure a `typesafe` backend and provide a `TYPESAFE_API_KEY`:
 
 ```yaml
-judgment:
-  provider: llm
-  model: cheap
-  timeout_seconds: 5
+judgments:
+  audit_jev:
+    provider: typesafe
+plugins:
+  - path: plugins/response-audit-plugin
+    settings:
+      agents: [research]
+      judgment: audit_jev
+      threshold: 0.9
 ```
 
-Each configured check makes one sequential judgment call.
-There is no automatic backend fallback or application-level retry.
-LLM judgments return booleans; the probability threshold applies to System One JEV (`typesafe`) and OpenAI Decisions.
+To use an LLM, set the backend's `model` to an existing alias under `models:`:
+
+```yaml
+judgments:
+  audit_llm:
+    provider: llm
+    model: cheap
+    timeout_seconds: 5
+plugins:
+  - path: plugins/response-audit-plugin
+    settings:
+      agents: [research]
+      judgment: audit_llm
+      threshold: 0.8  # ignored by llm, which returns a boolean
+```
+
+Each configured check makes one sequential judgment call, with no application-level retry.
 All backends reuse MindRoom's shared per-agent and process capacity limits.
 The after-response hook has a 30-second total timeout; each backend call also has its configured deadline.
+
+## Upgrading
+
+Move the fields from an old inline `judgment` object to a named entry under top-level `judgments:`, except for `threshold`, which now goes next to `judgment` in the plugin's `settings`.
+Set `settings.judgment` to the new alias. If you relied on the old implicit OpenAI Decisions backend, define and select the backend shown in the [quick start](../README.md#quick-start), or define it as `judgments.default` and omit `settings.judgment`.
+
+When upgrading from a version with the `citations` and `source_use` checks, remove `source_tools` and any `requires_source_tools` from the plugin settings, or every audit fails validation.
+When upgrading from `response-audit-jev-plugin`, install `response-audit-plugin` and update the `path:` in `config.yaml`; the old checkout and the old state directory, `mindroom_data/plugins/response-audit-jev/`, can be deleted, since the plugin now keeps its state in `mindroom_data/plugins/response-audit/`.
+Versions before the rename defaulted to System One JEV; use the `typesafe` backend above to keep it.
 
 ## Evidence and Limits
 
@@ -129,5 +166,5 @@ uv run --project ../mindroom pre-commit run --all-files
 ```
 
 On NixOS, run these inside the MindRoom `shell.nix` environment.
-CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.10.258`.
+CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.11.771`.
 Tests exercise real hook contexts and mock the provider/network boundary; they do not establish live judgment accuracy or a calibrated threshold.
