@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 
 from mindroom.attachments.storage import resolve_attachments
+from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.hooks import (
     AfterResponseContext,
     CancelledResponseContext,
@@ -126,6 +127,14 @@ async def audit_response(ctx: AfterResponseContext) -> None:
     if any(not request.complete for _, request in requests):
         ctx.logger.info("response_audit_skipped", reason="incomplete_evidence")
         return
+    backend = resolve_judgment(ctx.config, settings.judgment)
+    if backend is None:
+        ctx.logger.warning(
+            "response_audit_skipped",
+            reason="unknown_judgment" if settings.judgment is not None else "missing_default_judgment",
+            judgment=settings.judgment,
+        )
+        return
     if not await asyncio.to_thread(
         claim_attempt, ctx.state_root, envelope.agent_name, envelope.room_id, ctx.result.response_event_id
     ):
@@ -133,11 +142,12 @@ async def audit_response(ctx: AfterResponseContext) -> None:
     findings = []
     for check, request in requests:
         evaluate = create_judgment_evaluator(
-            settings.judgment,
+            backend,
             ctx.config,
             ctx.runtime_paths,
             owner=f"{ctx.runtime_paths.storage_root}:{envelope.agent_name}",
             question_id=check.id,
+            threshold=settings.threshold,
         )
         if evaluate is None:
             return
