@@ -18,6 +18,7 @@ from mindroom.judgment.state import (
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage
 from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, parse_msg_tags
+from mindroom.response_payload_preparation import _steered_follow_up_prompt
 from mindroom.tool_system.events import strip_visible_tool_markers
 
 QUESTION = JudgmentQuestion(
@@ -47,10 +48,6 @@ GUIDANCE = (
 MAX_NUDGES = 2
 
 _HISTORY_MESSAGES = 7  # Leave one of the native request's eight slots for the proposed answer.
-# MindRoom appends this model-only Steer note before wrapping the prompt in a Matrix tag.
-_STEER_SUFFIX = (
-    "\n\nYour previous reply was cut short by this message; carry on with the task, taking this message into account."
-)
 # Isolate each complete tag to read attributes the native sender/body parser does not expose.
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[.*?\]\]></msg>", re.DOTALL)
 _TAG_ATTR = re.compile(r"""([a-z_]+)=(["'])(.*?)\2""", re.DOTALL)
@@ -72,6 +69,8 @@ def _is_dialogue(message: RequestMessage) -> bool:
 
 
 def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None, str]]:
+    # An empty prompt isolates the installed host's model-only Steer suffix.
+    steer_suffix = _steered_follow_up_prompt("").rstrip()
     messages = reversed(ctx.messages)
     next(messages, None)  # The proposed answer is included separately.
     for message in messages:
@@ -93,7 +92,7 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
             if not own and (sender != ctx.requester_id or attrs.get("from") != sender):
                 continue
             if not own:
-                body = strip_user_turn_time_prefix(body).rstrip().removesuffix(_STEER_SUFFIX)
+                body = strip_user_turn_time_prefix(body).rstrip().removesuffix(steer_suffix)
             # MindRoom marks truncated visible history with a trailing ellipsis.
             text = "" if message.has_media or body.rstrip().endswith("…") else _prose(body)
             yield ("assistant" if own else "user"), event_id, text

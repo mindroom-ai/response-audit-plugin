@@ -666,7 +666,15 @@ def plugin_registry(start):
 
 
 @pytest.mark.asyncio
-async def test_continuation_judges_minimized_dialogue_without_posting_or_retaining_tools(continuation):
+@pytest.mark.parametrize("changed_steer_wording", [False, True])
+async def test_continuation_judges_minimized_dialogue_without_posting_or_retaining_tools(
+    continuation, monkeypatch, changed_steer_wording
+):
+    if changed_steer_wording:
+        monkeypatch.setattr(
+            "mindroom.response_payload_preparation._STEER_CONTINUATION_LINE",
+            "The previous reply was interrupted; consider the new message before continuing.",
+        )
     start, answer, end, calls, factory = continuation
     marker = "<mindroom_message_context>persisted private detail</mindroom_message_context>"
     _, status, proposed = answer.messages
