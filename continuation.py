@@ -50,6 +50,8 @@ GUIDANCE = (
 MAX_NUDGES = 2
 
 _HISTORY_MESSAGES = 7  # Leave one of the native request's eight slots for the proposed answer.
+# In-thread schedule prompts keep this banner even when Matrix history attributes them to the schedule creator.
+_SCHEDULED_TASK_HEADING = "⏰ [Automated Task]"
 # Interrupted replay renders retained calls as plain assistant text, including whole inputs and outputs.
 _RETAINED_TOOLS_HEADING = "Retained tool context from before interruption"
 # Isolate each complete tag to read attributes the native sender/body parser does not expose.
@@ -86,10 +88,10 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
     for message in messages:
         if message.role not in {"user", "assistant"} or not _is_dialogue(message):
             continue
-        if len(message.text) > MAX_REQUEST_BYTES:
-            break  # Don't clip or reach past this message.
         if message.role == "assistant":
             if not message.has_media:
+                if len(message.text) > MAX_REQUEST_BYTES:
+                    return  # Don't clip or reach past oversized dialogue.
                 yield "assistant", None, _prose(message.text)
             continue
         # The host may append an inline-file omission note outside the current Matrix tag.
@@ -99,14 +101,19 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
             attrs = {key: unescape(value) for key, _, value in _TAG_ATTR.findall(match[1])}
             if not (event_id := attrs.get("event_id")):
                 continue
-            [(sender, _, body)] = parse_msg_tags(match[0], default_sender="")
             own = attrs.get("sent_by_you") == "true"
-            if not own and (sender != ctx.requester_id or attrs.get("from") != sender):
+            if not own and attrs.get("from") != ctx.requester_id:
                 continue
+            [(sender, _, body)] = parse_msg_tags(match[0], default_sender="")
             if not own:
+                if sender != ctx.requester_id:
+                    continue
                 body = strip_user_turn_time_prefix(body).rstrip().removesuffix(steer_suffix)
-                if body.partition("\n")[0].endswith(AUDIT_FOLLOW_UP_HEADING):
-                    continue  # A stored hook-dispatch prompt can carry the original requester's ID.
+                heading = body.partition("\n")[0]
+                if heading == _SCHEDULED_TASK_HEADING or heading.endswith(AUDIT_FOLLOW_UP_HEADING):
+                    continue  # These synthetic prompts may carry a human requester's ID.
+            if len(body) > MAX_REQUEST_BYTES:
+                return
             # MindRoom marks truncated visible history with a trailing ellipsis.
             text = "" if has_media or body.rstrip().endswith("…") else _prose(body)
             yield ("assistant" if own else "user"), event_id, text

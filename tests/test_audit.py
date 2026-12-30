@@ -16,7 +16,7 @@ from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.execution_preparation import render_current_prompt
+from mindroom.execution_preparation import _context_messages_from_visible_messages, render_current_prompt
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.hooks import (
     AfterResponseContext,
@@ -36,10 +36,14 @@ from mindroom.hooks import (
 from mindroom.hooks.execution import emit, emit_after_answer, emit_collect
 from mindroom.judgment.answers import JudgmentResult
 from mindroom.llm.events import ReportedCall
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage, RequestToolCall
+from mindroom.plugin_loop_hooks import _request_view
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_payload_preparation import _steered_follow_up_prompt
+from mindroom.scheduling.executor import _prepare_scheduled_trigger
+from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -794,6 +798,69 @@ async def test_continuation_excludes_persisted_audit_follow_up_attributed_to_req
         {"role": "assistant", "text": _ANSWER},
     ]
     end.message_sender.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_continuation_excludes_visible_in_thread_schedule_attributed_to_requester(continuation):
+    start, answer, _, calls, _ = continuation
+    target = start.envelope.target
+    workflow = ScheduledWorkflow(
+        schedule_type="once",
+        message="Review the example register and update the totals.",
+        description="Review example register",
+        created_by=answer.requester_id,
+    )
+    content = await _prepare_scheduled_trigger(
+        None,
+        workflow,
+        start.config,
+        start.runtime_paths,
+        SimpleNamespace(latest_thread_event_id=AsyncMock(return_value=target.resolved_thread_id)),
+        HookRegistryState(HookRegistry.empty()),
+        "example-task",
+        None,
+        target,
+        "example-schedule",
+    )
+    timestamp = 1735732800000
+    scheduled = ResolvedVisibleMessage(
+        sender="@research:example.org",
+        body=prefix_user_turn_time(content["body"], timezone="UTC", timestamp_ms=timestamp),
+        timestamp=timestamp,
+        event_id="$scheduled",
+        content=content,
+        thread_id=target.resolved_thread_id,
+        latest_event_id="$scheduled",
+    )
+    [rendered] = _context_messages_from_visible_messages([scheduled], response_sender_id=scheduled.sender)
+    task, status, proposed = answer.messages
+    answer.messages = (task, _request_view(rendered), status, proposed)
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    [judgment] = calls
+    assert judgment["state"]["conversation"] == [
+        {"role": "user", "text": _TASK},
+        {"role": "user", "text": _STATUS},
+        {"role": "assistant", "text": _ANSWER},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_continuation_ignores_oversized_text_by_another_participant(continuation):
+    start, answer, _, calls, _ = continuation
+    task, status, proposed = answer.messages
+    other = tagged("log entry\n" * 1800, "$long-log", sender="@other:example.org")
+    answer.messages = (task, other, status, proposed)
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    [judgment] = calls
+    assert judgment["state"]["conversation"] == [
+        {"role": "user", "text": _TASK},
+        {"role": "user", "text": _STATUS},
+        {"role": "assistant", "text": _ANSWER},
+    ]
 
 
 @pytest.mark.asyncio
