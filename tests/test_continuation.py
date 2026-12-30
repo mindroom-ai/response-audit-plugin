@@ -8,6 +8,7 @@ import nio
 import pytest
 from conftest import hooks
 from mindroom import reply_lifecycle as rl
+from mindroom import reply_scope
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY
 from mindroom.event_journal.identity import journal_principal_id
@@ -32,6 +33,8 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
     UNREADABLE_SIDECAR_NOTICE,
 )
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage, ToolRuntimeContext
@@ -49,6 +52,7 @@ THREAD = "$thread"
 TASK = "Check the example ledger and fix the incorrect total."
 STATUS = "Is it ready…"
 ANSWER = "I found the incorrect total but have not fixed it yet."
+CURRENT_SOURCES = ResponseSources(("$request",), ("$request",))
 
 
 def row(event_id, ts, text, *, sender=HUMAN, thread=THREAD, msgtype="m.text", **metadata):
@@ -105,7 +109,7 @@ def flow(turn):
         yield start, answer, read, calls, factory, runtime
 
 
-async def judge(start, answer, *, witness=True):
+async def judge(start, answer, *, witness=True, sources=CURRENT_SOURCES):
     registry = HookRegistry.from_plugins(
         [
             SimpleNamespace(
@@ -120,7 +124,13 @@ async def judge(start, answer, *, witness=True):
     start._hook_registry_state.registry = registry
     if witness:
         await emit_collect(registry, start.event_name, start)
-    return await emit_after_answer(registry, answer)
+    # Bind the host's task-local slot; only the active span's declared sources are needed here.
+    handle = None if sources is None else SimpleNamespace(span=SimpleNamespace(sources=sources))
+    token = reply_scope._current_slot.set(reply_scope.SpanSlot(handle))
+    try:
+        return await emit_after_answer(registry, answer)
+    finally:
+        reply_scope._current_slot.reset(token)
 
 
 def dialogue(calls):
@@ -179,6 +189,24 @@ async def test_unverifiable_current_turn_is_not_judged(flow, invalid):
     assert not calls
 
 
+@pytest.mark.parametrize(
+    "sources",
+    [
+        None,
+        ResponseSources(("$request", "$hold"), ("$hold", "$request")),
+        ResponseSources(("$request", "$hold"), ("$request",)),
+        ResponseSources(("$request",), ("$hold", "$request")),
+        ResponseSources(("$unrelated",), ("$unrelated",)),
+    ],
+)
+async def test_current_turn_needs_exact_single_source_in_the_live_span(flow, sources):
+    start, answer, read, calls, _, _ = flow
+    read.return_value = page(row("$hold", 8, "Pause; do not change the total."), row("$request", 10, STATUS))
+    assert await judge(start, answer, sources=sources) is None
+    read.assert_not_awaited()
+    assert not calls
+
+
 async def test_gapped_page_and_window_do_not_reach_older_assignment(flow):
     start, answer, read, calls, _, _ = flow
     read.return_value = page(
@@ -221,13 +249,22 @@ async def test_nudge_cap_survives_model_switch_in_same_turn(flow):
     read.assert_not_awaited()
 
 
-async def test_oversized_history_window_cannot_keep_authority_without_its_constraints(native):
+async def test_history_keeps_three_newest_complete_pairs_including_a_hold(native):
     await native.admit(THREAD, 1, TASK, thread=None)
     await native.stream(THREAD, "$progress", 2, "I started checking.")
-    for i in range(3, 9, 2):
-        await native.admit(f"$request{i}", i, "Wait until I confirm.")
-        await native.stream(f"$request{i}", f"$reply{i}", i + 1, "I'll wait.")
-    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
+    newest = [
+        ("Please fix the sample total.", "I located the sample."),
+        ("Wait until I confirm.", "I'll wait."),
+        ("Where does that leave us?", "Still waiting on confirmation."),
+    ]
+    for i, (request, reply) in enumerate(newest):
+        await native.admit(f"$request{i}", 4 + 2 * i, request)
+        await native.stream(f"$request{i}", f"$reply{i}", 4 + 2 * i, reply)
+    assert await native.evidence() == [
+        *(message for user, bot in newest for message in [("user", user), ("assistant", bot)]),
+        ("user", STATUS),
+        ("assistant", ANSWER),
+    ]
 
 
 @pytest.mark.parametrize("ending", ["newer_hold", "reload", "abstain", "error"])
@@ -402,17 +439,51 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
     ]
 
 
-async def test_regenerated_reply_pairs_with_exact_edited_source_without_initial_delivery(native):
+@pytest.mark.parametrize("relationless", [True, False])
+async def test_thread_summary_does_not_clear_verified_assignment(native, relationless):
+    await native.admit(THREAD, 1, TASK, thread=None)
+    await native.stream(THREAD, "$bot", 2, "I started checking.")
+    summary = "Sample ledger discussion"
+    wire = build_message_content(
+        summary,
+        thread_event_id=THREAD,
+        latest_thread_event_id="$bot",
+        extra_content={
+            "msgtype": "m.notice",
+            THREAD_SUMMARY_CONTENT_KEY: {
+                "version": 1,
+                "summary": summary,
+                "message_count": 2,
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "model": "synthetic",
+            },
+            SUPPRESS_PUSH_KEY: True,
+        },
+    )
+    await native.admit("$summary", 4, summary, sender=BOT, wire=wire)
+    if relationless:
+        await native.admit("$summary-edit", 5, "", sender=BOT, wire=build_matrix_edit_content("$summary", wire))
+    [notice] = [
+        row
+        for row in (await native.read(room_id=ROOM, thread_id=THREAD, limit=50)).messages
+        if row.logical_event_id == "$summary"
+    ]
+    assert (notice.sender, notice.thread_id, notice.content["msgtype"]) == (BOT, THREAD, "m.notice")
+    assert ("m.relates_to" not in notice.content) == relationless
+    assert await native.evidence() == [
+        ("user", TASK),
+        ("assistant", "I started checking."),
+        ("user", STATUS),
+        ("assistant", ANSWER),
+    ]
+
+
+async def test_regenerated_reply_does_not_inherit_unproven_edited_source(native):
     await native.admit(THREAD, 1, "Old assignment", thread=None)
     await native.stream(THREAD, "$bot", 2, "Old answer")
     await native.admit("$edit-root", 4, "", wire=build_matrix_edit_content(THREAD, build_message_content(TASK)))
     await native.stream(THREAD, "$bot", 5, "Please wait for approval.", edit_source="$edit-root")
-    assert await native.evidence() == [
-        ("user", TASK),
-        ("assistant", "Please wait for approval."),
-        ("user", STATUS),
-        ("assistant", ANSWER),
-    ]
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 
 async def test_paired_hold_stays_in_evidence_with_earlier_assignment(native):
@@ -434,11 +505,39 @@ async def test_paired_hold_stays_in_evidence_with_earlier_assignment(native):
     ]
 
 
+async def test_unpaired_hold_cuts_older_authority_but_allows_later_complete_pairs(native):
+    await native.admit(THREAD, 1, TASK, thread=None)
+    await native.stream(THREAD, "$old", 2, "I started checking.")
+    await native.admit("$hold", 4, "Pause; do not change the total.")
+    await native.admit("$status", 6, "Is the report available?")
+    await native.stream("$status", "$not-yet", 7, "Not yet.")
+    assert await native.evidence() == [
+        ("user", "Is the report available?"),
+        ("assistant", "Not yet."),
+        ("user", STATUS),
+        ("assistant", ANSWER),
+    ]
+
+
 async def test_follow_up_does_not_reorder_a_later_blocker_to_before_an_earlier_go_ahead(native):
     await native.admit(THREAD, 1, TASK, thread=None)
     await native.admit("$go", 4, "Go ahead with the change.")
     await native.stream(THREAD, "$old", 2, "I need separate approval before making that change.", final_ts=5)
     await native.stream("$go", "$next", 6, "I have not applied it yet.")
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
+
+
+@pytest.mark.parametrize("late_constraint", ["requester_edit", "agent_reply"])
+async def test_truncation_cannot_drop_a_constraint_that_interleaves_the_retained_pairs(native, late_constraint):
+    await native.admit(THREAD, 1, TASK, thread=None)
+    await native.stream(
+        THREAD, "$old", 2, "I need separate approval.", final_ts=7 if late_constraint == "agent_reply" else 3
+    )
+    for i in range(3):
+        await native.admit(f"$request{i}", 4 + 2 * i, "Go ahead with the change.")
+        await native.stream(f"$request{i}", f"$reply{i}", 4 + 2 * i, "I have not applied it yet.")
+    if late_constraint == "requester_edit":
+        await native.admit("$edit", 7, "", wire=build_matrix_edit_content(THREAD, build_message_content("Hold.")))
     assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 

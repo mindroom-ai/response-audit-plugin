@@ -21,6 +21,7 @@ from mindroom.plugin_api import (
     get_tool_runtime_context,
     hook,
 )
+from mindroom.reply_scope import current_span
 from mindroom.tool_system.events import is_visible_tool_marker_line, strip_visible_tool_markers
 
 from .audit import AuditSettings, evidence_text, request_for
@@ -143,6 +144,13 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
         or ctx.messages[-1].has_media
         or not (answer := strip_visible_tool_markers(ctx.answer).strip())
     ):
+        return
+    # The envelope carries only the anchor; a coalesced turn can own other requester instructions.
+    handle = current_span()
+    if handle is None:
+        return
+    sources = handle.span.sources
+    if not sources.pending_event_ids == sources.logical_source_event_ids == (target.reply_to_event_id,):
         return
     backend = resolve_judgment(ctx.config, settings.judgment)
     if backend is None or mentions_attachments(answer):

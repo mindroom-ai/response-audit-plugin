@@ -71,8 +71,9 @@ Leave `agents` unset if you do not want research or custom checks after delivery
 
 For example, if an agent answers “Check the sample ledger and fix the incorrect total” with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
 A later “Is it ready?” can trigger the check when the same conversation contains the earlier assignment paired with a verified completed reply from that agent.
+It uses at most the three newest complete pairs, ignoring thread summaries that are not replies to those requests.
 An explicit status-only request, a hold, or a genuine blocker is not a reason to continue.
-The check does not carry an earlier assignment across a missing, unreadable, or cancelled reply that could change its meaning.
+The check does not carry an earlier assignment across an unpaired request or a missing, unreadable, or cancelled reply that could change its meaning.
 
 The check does not fetch history or inspect model replay, but it sends recent visible requester and agent prose and the proposed answer to your configured judgment provider.
 This can add latency and model cost, including a spare model request even if the agent has no tool calls left.

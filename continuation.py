@@ -55,7 +55,7 @@ MAX_NUDGES = 2
 
 # Match the host's latest-sender lookup window; no paging, hydration or fork traversal.
 PAGE_LIMIT = 50
-_HISTORY_MESSAGES = 7  # Leave the eighth slot for the proposed answer.
+_HISTORY_PAIRS = 3  # Leave two of the eight slots for the current request and answer.
 _AUTOMATION_KEYS = (constants.AUTOMATION_ORIGIN_KEY, constants.HOOK_SOURCE_KEY, matrix.SILENT_SCHEDULE_RUN_CONTENT_KEY)
 _NON_PROSE_KEYS = (
     constants.ATTACHMENT_IDS_KEY,
@@ -106,63 +106,58 @@ def _text(row: VisibleMessage, *, reply_for: str | None = None) -> str:
 
 
 async def _paired_history(
-    page: ConversationPage,
-    current: VisibleMessage,
-    agent: str,
-    entity: str,
+    human: list[VisibleMessage],
+    reply_rows: dict[str, VisibleMessage],
     store: PrincipalStore,
+    *,
+    entity: str,
+    thread: str | None,
 ) -> list[JudgmentMessage]:
     history: list[JudgmentMessage] = []
-    source = None
-    cut_at = -1  # Do not place a newer requester turn before an earlier reply’s visible revision.
-    requester = current.sender
-    other_sources = {row.logical_event_id for row in page.messages if row.sender != requester}
+    current = human[-1]
+    scope = (entity, current.room_id, thread)
+    before = current.created_ts
+    collecting = True
     replies = store.replies
-    for row in page.messages:
-        if row is current:
-            break
-        if row.sender == requester:
-            text = _text(row) if row.created_ts > cut_at else ""
-            if not text or (history and history[-1].sender == "user"):
-                history.clear()
-            source = row if text else None
-            if text:
-                history.append(JudgmentMessage("user", text))
-            else:
-                cut_at = max(cut_at, row.revision_ts)
-        elif row.sender == agent and source is not None and not _automated(row):
-            reply = await replies.for_event(row.logical_event_id)
-            span = None
-            if reply is not None and (reply.entity_name, reply.room_id, reply.thread_id) == (
-                entity,
-                row.room_id,
-                row.thread_id,
-            ):
-                span = await replies.span(reply.last_span_id)
-                if span is not None and other_sources.issuperset(span.sources.logical_source_event_ids):
-                    continue
-            # Normal spans consume the original source; regeneration consumes its edit but owns the same logical source.
-            if (
-                reply is not None
-                and reply.state is rl.ReplyState.COMPLETED
-                and reply.confirmed
-                and not reply.placeholder_only
-                and span is not None
-                and span.outcome is rl.SpanOutcome.COMPLETED
-                and span.sources.logical_source_event_ids == (source.logical_event_id,)
-                and span.sources.pending_event_ids == (source.revision_event_id,)
-                and (source.revision_event_id == source.logical_event_id or span.kind is rl.SpanKind.REGENERATION)
-                and max(cut_at, source.revision_ts) <= row.revision_ts <= current.created_ts
-                and (text := _text(row, reply_for=requester))
-            ):
-                history.append(JudgmentMessage("assistant", text))
-                cut_at = row.revision_ts
-            else:
-                history.clear()
-                source = None
-                cut_at = max(cut_at, row.revision_ts)
-    # Do not keep old authority by trimming away part of the dialogue that constrains it.
-    return history if history and history[-1].sender == "assistant" and len(history) < _HISTORY_MESSAGES else []
+    for source in reversed(human[:-1]):
+        # Projection order is by creation: an omitted source or its reply can still interleave the suffix.
+        if source.revision_ts >= before:
+            return []
+        if not collecting and not any(row.revision_ts >= before for row in reply_rows.values()):
+            continue  # No omitted visible reply can overlap; still check older requester edits.
+        ids = (source.logical_event_id,)
+        reply = await replies.for_sources(ids)
+        row = None
+        if reply is not None and (reply.entity_name, reply.room_id, reply.thread_id) == scope:
+            row = reply_rows.get(reply.event_id or "")
+            if row is not None and row.revision_ts >= before:
+                return []
+        if not collecting:
+            continue
+        if (
+            reply is not None
+            and row is not None
+            and source.revision_event_id == source.logical_event_id
+            and source.revision_ts <= row.created_ts <= row.revision_ts
+            and (request_text := _text(source))
+            and reply.state is rl.ReplyState.COMPLETED
+            and reply.confirmed
+            and not reply.placeholder_only
+            and (span := await replies.span(reply.last_span_id)) is not None
+            and span.outcome is rl.SpanOutcome.COMPLETED
+            and span.kind is not rl.SpanKind.REGENERATION
+            and span.sources.pending_event_ids == span.sources.logical_source_event_ids == ids
+            and (reply_text := _text(row, reply_for=current.sender))
+        ):
+            history.extend((JudgmentMessage("assistant", reply_text), JudgmentMessage("user", request_text)))
+            del reply_rows[row.logical_event_id]
+            before = source.created_ts
+            collecting = len(history) < 2 * _HISTORY_PAIRS
+        elif not history:
+            return []
+        else:
+            collecting = False  # Never reach past an unpaired or opaque request for older authority.
+    return history[::-1]
 
 
 async def continuation_request(
@@ -194,7 +189,8 @@ async def continuation_request(
         return None
     history = []
     if store is not None and not (page.hydration_truncated or page.room_recovery_truncated):
-        history = await _paired_history(page, current, agent, entity, store)
+        reply_rows = {row.logical_event_id: row for row in page.messages if row.sender == agent}
+        history = await _paired_history(human, reply_rows, store, entity=entity, thread=thread)
     return build_judgment_request(
         QUESTION,
         (*history, JudgmentMessage("user", text), JudgmentMessage("assistant", answer)),

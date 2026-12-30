@@ -146,19 +146,21 @@ The ledger is retained until its state directory is removed; it stores no messag
 ## In-turn Evidence and Limits
 
 `premature_stop_agents` defaults to `[]` independently of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
-It runs only for a witnessed direct human Matrix turn from an opted-in standalone agent.
-Teams, delegated replies, automation, silent or restricted turns, and turns without a live source capture are skipped.
+It runs only for a witnessed direct human Matrix turn from an opted-in standalone agent whose active reply span owns exactly that one original source.
+Teams, delegated replies, automation, silent or restricted turns, and coalesced turns are skipped.
 The in-memory source capture shares the existing 128-turn limit and one-hour TTL; it holds IDs, not dialogue, and is lost on restart.
 MindRoom offers `turn:after_answer` for normal answers when another model request is allowed; its budget, approval and waiting-input rules still apply.
 
 The plugin reads a page of at most 50 visible events from the current conversation's local projection, without pagination, hydration, network history reads, or fork-parent traversal.
-It uses the witnessed current requester message and the proposed answer, plus up to six older dialogue entries when they form a complete sequence of linked requester–reply pairs.
-A prior reply must be completed and acknowledged in this agent's local reply store, and its last span must name exactly that requester's logical message and visible revision.
-Regeneration preserves that logical link while answering the edit, so the plugin reads the latest visible prose without using the original delivery or a Matrix thread fallback to prove ownership.
+It uses the witnessed current requester message and the proposed answer, plus at most the three newest complete requester–reply pairs, in chronological order.
+Starting with the most recent earlier requester message, the plugin looks up its reply in this agent's local reply store and requires a completed, acknowledged reply with visible prose and a last span that owns just that original source.
+Edited requester messages and regenerated replies cannot provide a historical pair.
+Other same-agent events, including thread summaries with no owned reply, are not evidence and do not break a pair.
 A requester stamp on the agent's reply is accepted only after the local link is verified and only when it matches the requester.
 Other participants' dialogue, known automation, media, quoted replies, and tool traces are not sent.
-An unpaired or opaque requester message, a cancelled or incomplete relevant reply, overlapping dialogue revisions, or a reported history gap prevents carrying older instructions across it.
-If the paired dialogue cannot fit as a whole, the plugin uses the current request alone rather than keeping an old task and dropping a later hold.
+An unpaired or opaque requester message, a cancelled or incomplete relevant reply, or a reported history gap prevents carrying older instructions across it.
+Truncation drops only older pairs, so a later paired hold stays with any earlier assignment retained in the window.
+If an earlier requester revision or its reply overlaps the retained history, the plugin uses only the current request rather than reordering or dropping a potentially intervening constraint.
 A missing or changed current source, a newer requester message or revision, or pending revision repair skips the check.
 A cold or short local projection can miss an older assignment, but a tool-heavy model replay does not shrink this local window.
 The plugin rechecks the same local window before acting on a positive judgment, but cannot see events the host has not yet learned about.
