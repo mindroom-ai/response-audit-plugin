@@ -11,25 +11,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mindroom.judgment.state import MAX_REQUEST_BYTES
-from mindroom.plugin_api import MessageTarget
 
 MAX_TOOLS = 32
 MAX_CAPTURES = 128
 CAPTURE_TTL_SECONDS = 3600
-CaptureKey = tuple[str, str, str, str, str | None, str | None]
+CaptureKey = tuple[str, str, str, str, str]
 
 
 @dataclass(slots=True)
 class Capture:
     """Observations from a turn whose beginning this plugin actually witnessed."""
 
-    audit_tools: bool
-    continuation_source: tuple[str, MessageTarget] | None = None  # Requester and target IDs, never the prompt.
     started: float = field(default_factory=time.monotonic)
     tools: list[dict[str, object]] = field(default_factory=list)
     complete: bool = True
     size: int = 0
-    nudges: int = 0  # This turn can span multiple host RunRecords.
 
     def record(self, name: str, arguments: dict[str, object], result: object, *, failed: bool, blocked: bool) -> None:
         """Refuse oversized/unsupported evidence rather than silently truncate it."""

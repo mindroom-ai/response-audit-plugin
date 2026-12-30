@@ -1,25 +1,112 @@
-"""Behavioral contracts for response audits through MindRoom hooks."""
+"""Behavioral contracts for post-response audits through public MindRoom hooks."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import sys
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from conftest import ROOT, hooks
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks import (
+    AfterResponseContext,
     CancelledResponseContext,
     CancelledResponseInfo,
     HookRegistry,
+    HookRegistryState,
+    MessageEnrichContext,
+    MessageEnvelope,
+    ResponseResult,
+    SenderKind,
     ToolAfterCallContext,
     TurnIntent,
+    TurnOrigin,
+    TurnTrust,
 )
 from mindroom.judgment.answers import JudgmentResult
+from mindroom.message_target import MessageTarget
+from mindroom.plugin_api import AfterAnswerContext, RequestMessage, RequestToolCall, ToolRuntimeContext
+from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.turn_restrictions import TurnRestrictions
 from pydantic import ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("audit_plugin", ROOT / "hooks.py", submodule_search_locations=[str(ROOT)])
+assert spec and spec.loader
+hooks = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = hooks
+spec.loader.exec_module(hooks)
+
+
+@pytest.fixture
+def turn(tmp_path, monkeypatch):
+    registry = HookRegistry.empty()
+    settings = {"agents": ["research"]}
+    origin = TurnOrigin(
+        transport_sender_id="@human:example.org",
+        requester_id="@human:example.org",
+        sender_entity_name=None,
+        requester_entity_name=None,
+        sender_kind=SenderKind.USER,
+        requester_kind=SenderKind.USER,
+        intent=TurnIntent.USER_MESSAGE,
+        source_kind="message",
+        trust=TurnTrust.EXTERNAL,
+    )
+    envelope = MessageEnvelope(
+        source_event_id="$request",
+        target=MessageTarget.resolve("!room:example.org", "$thread", "$request"),
+        body="Look up the current figure and cite the source.",
+        attachment_ids=(),
+        mentioned_agents=("research",),
+        agent_name="research",
+        origin=origin,
+    )
+    common = dict(
+        plugin_name="response-audit",
+        settings=settings,
+        config=Config.model_validate(
+            {
+                "agents": {"research": {"display_name": "Research"}, "other": {"display_name": "Other"}},
+                "judgments": {"default": {"provider": "openai_decisions", "timeout_seconds": 5.0}},
+            }
+        ),
+        runtime_paths=resolve_runtime_paths(
+            config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data", process_env={}
+        ),
+        logger=MagicMock(),
+        correlation_id="turn-one",
+        message_sender=AsyncMock(return_value="$feedback"),
+        _hook_registry_state=HookRegistryState(registry),
+        _hook_registry_snapshot=registry,
+    )
+    start = MessageEnrichContext(
+        **common,
+        event_name="message:enrich",
+        envelope=envelope,
+        target_entity_name="research",
+        target_member_names=None,
+    )
+    end = AfterResponseContext(
+        **common,
+        event_name="message:after_response",
+        result=ResponseResult("The value is 42.", "$answer", "send", "ai", envelope),
+    )
+    calls = []
+
+    async def evaluate(request):
+        calls.append(json.loads(request.body))
+        return JudgmentResult(True, 0.99, None, "test", 1, 10, 1, request.state_bytes)
+
+    factory = MagicMock(return_value=evaluate)
+    monkeypatch.setattr(hooks, "create_judgment_evaluator", factory)
+    return start, end, calls, factory
 
 
 def tool(start, **kwargs):
@@ -39,7 +126,6 @@ def tool(start, **kwargs):
         config=start.config,
         runtime_paths=start.runtime_paths,
         correlation_id=start.correlation_id,
-        turn_id=start.turn_id,
         plugin_name=start.plugin_name,
     )
     return ToolAfterCallContext(**(fields | kwargs))
@@ -498,3 +584,143 @@ async def test_delivery_failure_is_not_retried(turn):
     await hooks.audit_response(end)
     end.message_sender.assert_awaited_once()
     assert len(calls) == 1
+
+
+@pytest.fixture
+def continuation(turn, monkeypatch):
+    start, _, _, _ = turn
+    start.settings.update(agents=[], premature_stop_agents=["research"])
+    runtime = ToolRuntimeContext(
+        agent_name="research",
+        target=start.envelope.target,
+        requester_id=start.envelope.requester_id,
+        client=None,
+        config=start.config,
+        runtime_paths=start.runtime_paths,
+        plugins=None,
+        conversation_reader=None,
+        relations=None,
+        source_kind="message",
+        _matrix_reply_available=True,
+    )
+    monkeypatch.setattr(hooks, "get_tool_runtime_context", lambda: runtime)
+    ctx = AfterAnswerContext(
+        agent_name=runtime.agent_name,
+        room_id=runtime.room_id,
+        thread_id=runtime.resolved_thread_id,
+        requester_id=runtime.requester_id,
+        session_id=runtime.session_id,
+        correlation_id=start.correlation_id,
+        config=start.config,
+        runtime_paths=start.runtime_paths,
+        settings=start.settings,
+        messages=(tagged("Is it ready?"),),
+        answer="I found the incorrect total but haven't fixed it yet.",
+        continuations=0,
+        message_sender=start.message_sender,
+        _hook_registry_state=start._hook_registry_state,
+        _hook_registry_snapshot=start._hook_registry_snapshot,
+    )
+    return ctx, runtime
+
+
+def tagged(text, sender="@human:example.org", **flags):
+    return RequestMessage(
+        role="user", text=render_msg_tag(sender=sender, display_name="Private name", body=text), **flags
+    )
+
+
+async def test_continuation_uses_only_recent_requester_text_and_new_answer(turn, continuation):
+    ctx, _ = continuation
+    ctx.settings["threshold"] = 0.9
+    ctx.messages = (
+        tagged("Too old"),
+        tagged("Check the example ledger."),
+        tagged("Fix the incorrect total.\n<mindroom_message_context>private enrichment</mindroom_message_context>"),
+        tagged("Other participant", sender="@other:example.org"),
+        tagged("Media", has_media=True),
+        tagged("Tool-bearing", tool_calls=(RequestToolCall(id="call", name="read", arguments="{}"),)),
+        *ctx.messages,
+        RequestMessage(role="system", text="System prompt"),
+        RequestMessage(role="assistant", text="Earlier prose with a tool dump"),
+        RequestMessage(role="tool", text="Tool result"),
+        tagged("Runtime note", is_context=True),
+        RequestMessage(role="assistant", text=ctx.answer),
+    )
+    await hooks.catch_premature_stop(ctx)
+    [request] = turn[2]
+    assert request["state"]["conversation"] == [
+        {"role": "user", "text": "Check the example ledger."},
+        {"role": "user", "text": "Fix the incorrect total."},
+        {"role": "user", "text": "Is it ready?"},
+        {"role": "assistant", "text": ctx.answer},
+    ]
+    assert turn[3].call_args.kwargs["threshold"] == 0.9
+    assert ctx._decision and "permissions" in ctx._decision
+    ctx.message_sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        RequestMessage(role="user", text="Status only"),
+        tagged("Did it work?", "@other:example.org"),
+        tagged("Image", has_media=True),
+    ],
+)
+async def test_ineligible_current_input_does_not_judge_old_assignment(turn, continuation, current):
+    ctx, _ = continuation
+    ctx.messages = (tagged("Fix the incorrect total."), current)
+    await hooks.catch_premature_stop(ctx)
+    turn[3].assert_not_called()
+    assert ctx._decision is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"automation_origin": "schedule"},
+        {"transport_agent_name": "team"},
+        {"parent_turn_id": "parent"},
+        {"turn_restrictions": TurnRestrictions(no_tools=True)},
+        {"silent": True},
+        {"_matrix_reply_available": False},
+    ],
+)
+async def test_continuation_skips_noninteractive_replies(turn, continuation, monkeypatch, updates):
+    ctx, runtime = continuation
+    monkeypatch.setattr(hooks, "get_tool_runtime_context", lambda: replace(runtime, **updates))
+    await hooks.catch_premature_stop(ctx)
+    turn[3].assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["opt_out", "cap", "bot", "oversized", "sensitive"])
+async def test_continuation_skips_ineligible_turns(turn, continuation, change):
+    ctx, _ = continuation
+    if change == "opt_out":
+        ctx.settings = {"agents": ["research"]}
+    elif change == "cap":
+        ctx.continuations = 2
+    elif change == "bot":
+        ctx.config.bot_accounts = [ctx.requester_id]
+    else:
+        ctx.answer = "a" * 17_000 if change == "oversized" else "Authorization: Bearer sk-" + "a" * 48
+    await hooks.catch_premature_stop(ctx)
+    turn[3].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("decision", "failure", "active"),
+    [(False, None, True), (None, None, True), (True, "timeout", True), (True, None, False)],
+)
+async def test_continuation_requires_a_positive_judgment_while_active(turn, continuation, decision, failure, active):
+    ctx, _ = continuation
+
+    async def evaluate(request):
+        if not active:
+            ctx._hook_registry_state.registry = HookRegistry.empty()
+        return JudgmentResult(decision, None, failure, "test", 0, None, None, request.state_bytes)
+
+    turn[3].return_value = evaluate
+    await hooks.catch_premature_stop(ctx)
+    assert ctx._decision is None

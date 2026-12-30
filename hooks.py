@@ -1,15 +1,17 @@
-"""Audit MindRoom replies before completion or after delivery, independently."""
+"""Audit completed MindRoom responses and request one targeted correction."""
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
 
-from mindroom.attachments.storage import mentions_attachments, resolve_attachments
+from mindroom.attachments.storage import resolve_attachments
 from mindroom.config.judgment import JudgmentConfig
 from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.judgment.evaluator import create_judgment_evaluator
+from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.plugin_api import (
     AfterAnswerContext,
     AfterResponseContext,
@@ -17,33 +19,39 @@ from mindroom.plugin_api import (
     HookContext,
     MessageEnrichContext,
     MessageEnvelope,
+    RequestMessage,
     ToolAfterCallContext,
     get_tool_runtime_context,
     hook,
+    is_human_user,
 )
-from mindroom.reply_scope import current_span
-from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.tool_system.events import is_visible_tool_marker_line, strip_visible_tool_markers
+from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.tool_system.events import is_visible_tool_marker_line
 
 from .audit import AuditSettings, evidence_text, request_for
-from .continuation import GUIDANCE, MAX_NUDGES, PAGE_LIMIT, QUESTION, continuation_request
 from .state import Capture, CaptureKey, captures, claim_attempt, prune
 
 
-def _capture_key(ctx: HookContext, agent: str, room: str) -> CaptureKey:
-    # Child replies may share the parent's correlation ID and agent name, but not its turn ID.
-    root = str(ctx.runtime_paths.storage_root)
-    return root, ctx.plugin_name, agent, room, ctx.turn_id, ctx.correlation_id if ctx.turn_id is None else None
-
-
-def _bind_evaluator(ctx: HookContext, settings: AuditSettings, backend: JudgmentConfig, agent: str, question_id: str):
+def _evaluator(ctx: HookContext, backend: JudgmentConfig, agent: str, question_id: str, threshold: float):
     return create_judgment_evaluator(
         backend,
         ctx.config,
         ctx.runtime_paths,
         owner=f"{ctx.runtime_paths.storage_root}:{agent}",
         question_id=question_id,
-        threshold=settings.threshold,
+        threshold=threshold,
+    )
+
+
+def _message_key(
+    ctx: MessageEnrichContext | AfterResponseContext | CancelledResponseContext, envelope: MessageEnvelope
+) -> CaptureKey:
+    return (
+        str(ctx.runtime_paths.storage_root),
+        ctx.plugin_name,
+        envelope.agent_name,
+        envelope.room_id,
+        ctx.correlation_id,
     )
 
 
@@ -81,113 +89,16 @@ def _reply_opening(response: str) -> str:
 async def begin_audit(ctx: MessageEnrichContext) -> None:
     """Observe turn admission without adding anything to the agent's prompt."""
     settings = AuditSettings.model_validate(ctx.settings)
-    envelope = ctx.envelope
-    agent = envelope.agent_name
-    if ctx.target_member_names is not None or agent not in ctx.config.agents:
-        return
-    audit_tools = _eligible(envelope, settings)
-    origin = envelope.origin
-    source = envelope.source_event_id
-    continuation_source = None
     if (
-        agent in settings.premature_stop_agents
-        and ctx.turn_id
-        and ctx.parent_turn_id is None
-        and source == envelope.target.reply_to_event_id
-        and origin._human_authored
-        and origin.source_kind == MESSAGE_SOURCE_KIND
-        and origin.effective_automation_origin is None
-        and not (origin.silent or origin.restrictions.is_restricted or envelope.hook_source)
-        and envelope.body.strip()
-    ):
-        continuation_source = (envelope.requester_id, envelope.target)
-    if not audit_tools and continuation_source is None:
-        return
-    prune()
-    key = _capture_key(ctx, agent, envelope.room_id)
-    captures.setdefault(key, Capture(audit_tools, continuation_source))
-    prune()
-
-
-@hook("turn:after_answer", name="catch-premature-stop", timeout_ms=6000)
-async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
-    """Suggest another step in this reply only when a complete judgment supports it."""
-    runtime = get_tool_runtime_context()
-    if (
-        runtime is None
-        or not ctx.turn_id
-        or not ctx.room_id
-        or ctx.parent_turn_id is not None
-        or ctx.continuations >= MAX_NUDGES
-        or not ctx.is_active()
-        or not runtime.matrix_reply_available
-        or runtime.silent
-        or runtime.turn_restrictions.is_restricted
-        or (runtime.turn_id, runtime.agent_name, runtime.room_id, runtime.resolved_thread_id, runtime.requester_id)
-        != (ctx.turn_id, ctx.agent_name, ctx.room_id, ctx.thread_id, ctx.requester_id)
+        ctx.target_member_names is not None
+        or ctx.envelope.agent_name not in ctx.config.agents
+        or not _eligible(ctx.envelope, settings)
     ):
         return
     prune()
-    key = _capture_key(ctx, ctx.agent_name, ctx.room_id)
-    capture = captures.get(key)
-    if capture is None or capture.continuation_source is None or capture.nudges >= MAX_NUDGES:
-        return
-    requester, target = capture.continuation_source
-    settings = AuditSettings.model_validate(ctx.settings)
-    agent = runtime.client.user_id if runtime.client else None
-    if (
-        requester != ctx.requester_id
-        or runtime.target != target
-        or not agent
-        or agent == requester
-        or ctx.agent_name not in settings.premature_stop_agents
-        or not ctx.messages
-        or ctx.messages[-1].has_media
-        or not (answer := strip_visible_tool_markers(ctx.answer).strip())
-    ):
-        return
-    # The envelope carries only the anchor; a coalesced turn can own other requester instructions.
-    handle = current_span()
-    if handle is None:
-        return
-    sources = handle.span.sources
-    if not sources.pending_event_ids == sources.logical_source_event_ids == (target.reply_to_event_id,):
-        return
-    backend = resolve_judgment(ctx.config, settings.judgment)
-    if backend is None or mentions_attachments(answer):
-        return
-
-    def active() -> bool:
-        return ctx.is_active() and capture.nudges < MAX_NUDGES and captures.get(key) is capture
-
-    async def read_evidence():
-        page = await runtime.conversation_reader.read(
-            room_id=ctx.room_id, thread_id=runtime.resolved_thread_id, limit=PAGE_LIMIT
-        )
-        senders = equivalent_requester_ids(requester, ctx.config, ctx.runtime_paths)
-        return await continuation_request(
-            page, target, requester, senders, agent, answer, runtime.membership, handle.reply
-        )
-
-    try:
-        async with asyncio.timeout(5) as deadline:
-            request = await read_evidence()
-            if not active() or request is None or not request.complete:
-                return
-            evaluate = _bind_evaluator(ctx, settings, backend, ctx.agent_name, QUESTION.id)
-            if evaluate is None:
-                return
-            result = await evaluate(request)
-            if result.failure is not None or result.decision is not True or not active():
-                return
-            # The projection may have changed during inference; only act on still-current evidence.
-            if await read_evidence() != request:
-                return
-        if not deadline.expired() and active():
-            ctx.continue_with(GUIDANCE)
-            capture.nudges += 1
-    except Exception:
-        return  # Provider or projection errors may contain private evidence; don't swallow cancellation.
+    key = _message_key(ctx, ctx.envelope)
+    captures.setdefault(key, Capture())
+    prune()
 
 
 @hook("tool:after_call", name="record-audit-tool", timeout_ms=300)
@@ -196,17 +107,16 @@ async def record_tool(ctx: ToolAfterCallContext) -> None:
     if ctx.runtime_paths is None or ctx.room_id is None:
         return
     prune()
-    key = _capture_key(ctx, ctx.agent_name, ctx.room_id)
+    key = (str(ctx.runtime_paths.storage_root), ctx.plugin_name, ctx.agent_name, ctx.room_id, ctx.correlation_id)
     capture = captures.get(key)
-    if capture is not None and capture.audit_tools:
+    if capture is not None:
         capture.record(ctx.tool_name, ctx.arguments, ctx.result, failed=ctx.error is not None, blocked=ctx.blocked)
 
 
 @hook("message:cancelled", name="discard-response-audit", timeout_ms=1000)
 async def cancel_audit(ctx: CancelledResponseContext) -> None:
     """Incomplete or cancelled replies never trigger a corrective message."""
-    envelope = ctx.info.envelope
-    captures.pop(_capture_key(ctx, envelope.agent_name, envelope.room_id), None)
+    captures.pop(_message_key(ctx, ctx.info.envelope), None)
 
 
 @hook("message:after_response", name="audit-response", timeout_ms=30000)
@@ -214,11 +124,10 @@ async def audit_response(ctx: AfterResponseContext) -> None:
     """Judge delivered text and post one combined, agent-addressed follow-up."""
     prune()
     envelope = ctx.result.envelope
-    capture = captures.pop(_capture_key(ctx, envelope.agent_name, envelope.room_id), None)
+    capture = captures.pop(_message_key(ctx, envelope), None)
     settings = AuditSettings.model_validate(ctx.settings)
     if (
         capture is None
-        or not capture.audit_tools
         or not capture.complete
         or not _eligible(envelope, settings)
         or ctx.result.response_kind != "ai"
@@ -253,7 +162,7 @@ async def audit_response(ctx: AfterResponseContext) -> None:
         return
     findings = []
     for check, request in requests:
-        evaluate = _bind_evaluator(ctx, settings, backend, envelope.agent_name, check.id)
+        evaluate = _evaluator(ctx, backend, envelope.agent_name, check.id, settings.threshold)
         if evaluate is None:
             return
         try:
@@ -286,3 +195,83 @@ async def audit_response(ctx: AfterResponseContext) -> None:
         },
         trigger_dispatch=True,
     )
+
+
+_PREMATURE_STOP = JudgmentQuestion(
+    id="premature-stop",
+    instructions="Is the proposed answer stopping before doing work still explicitly assigned by the requester?",
+    when_true=(
+        "A clear assignment remains unfinished and a safe, authorized step can be taken now. "
+        "A bare follow-up like 'Is it ready?' can refer to an earlier assignment without cancelling it."
+    ),
+    when_false=(
+        "The requester explicitly asks for status or analysis only, directs a hold or stop, or the work must wait, "
+        "is already done, is blocked by permission, consent, safety or budget, or the evidence is uncertain."
+    ),
+)
+
+
+def _requester_texts(messages: tuple[RequestMessage, ...], requester: str) -> list[str]:
+    texts = []
+    for message in reversed(messages):
+        if message.role != "user" or message.is_context:
+            continue
+        if message.has_media or message.tool_calls or message.tool_call_id is not None or message.tool_name is not None:
+            if not texts:
+                return []
+            continue
+        for sender, _, body in reversed(parse_msg_tags(message.text, default_sender="")):
+            text = strip_enrichment_blocks(body).strip() if sender == requester else ""
+            # An ineligible latest input must not revive an earlier assignment.
+            if not text and not texts:
+                return []
+            if text:
+                texts.append(text)
+                if len(texts) == 3:
+                    return texts[::-1]
+    return texts[::-1]
+
+
+@hook("turn:after_answer", name="catch-premature-stop", timeout_ms=5000)
+async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
+    """Give an opted-in agent advisory guidance before it ends a human reply."""
+    if ctx.continuations >= 2 or ctx.parent_turn_id is not None or not ctx.is_active():
+        return
+    settings = AuditSettings.model_validate(ctx.settings)
+    runtime = get_tool_runtime_context()
+    requester = ctx.requester_id
+    if (
+        ctx.agent_name not in settings.premature_stop_agents
+        or runtime is None
+        or not runtime.matrix_reply_available
+        or runtime.source_kind != MESSAGE_SOURCE_KIND
+        or runtime.hook_source
+        or runtime.automation_origin is not None
+        or runtime.silent
+        or runtime.is_delegated_child
+        or runtime.turn_restrictions.is_restricted
+        or runtime.recipient != ctx.agent_name
+        or ctx.agent_name not in ctx.config.agents
+        or not requester
+        or requester != runtime.requester_id
+        or not is_human_user(requester, ctx.config, ctx.runtime_paths)
+    ):
+        return
+    texts = _requester_texts(ctx.messages, requester)
+    if not texts or not ctx.answer.strip() or (backend := resolve_judgment(ctx.config, settings.judgment)) is None:
+        return
+    request = build_judgment_request(
+        _PREMATURE_STOP,
+        (*(JudgmentMessage("user", text) for text in texts), JudgmentMessage("assistant", ctx.answer)),
+        instructions="Use only the supplied evidence, with the last user message taking precedence over earlier ones.",
+    )
+    if not request.complete:
+        return
+    evaluate = _evaluator(ctx, backend, ctx.agent_name, _PREMATURE_STOP.id, settings.threshold)
+    if evaluate is not None:
+        result = await evaluate(request)
+        if result.failure is None and result.decision is True and ctx.is_active():
+            ctx.continue_with(
+                "Recheck the latest instructions, actual state, permissions and limits. "
+                "Continue only if a safe, authorized step remains; this note grants no authority."
+            )

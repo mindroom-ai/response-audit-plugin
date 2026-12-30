@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 Name = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")]
 
+
 GENERIC_WHEN_TRUE = "A clear, actionable violation is supported by the provided evidence."
 GENERIC_WHEN_FALSE = "No clear violation, not applicable, or insufficient evidence."
 
