@@ -37,9 +37,11 @@ from mindroom.judgment.answers import JudgmentResult
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage, RequestToolCall
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.response_payload_preparation import _steered_follow_up_prompt
 from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.user_turn_time import prefix_user_turn_time
 from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -667,9 +669,10 @@ def plugin_registry(start):
 async def test_continuation_judges_minimized_dialogue_without_posting_or_retaining_tools(continuation):
     start, answer, end, calls, factory = continuation
     marker = "<mindroom_message_context>persisted private detail</mindroom_message_context>"
-    task, status, proposed = answer.messages
+    _, status, proposed = answer.messages
+    task = tagged(prefix_user_turn_time(_TASK, timezone="UTC", timestamp_ms=1735732800000), "$assignment")
     current = render_current_prompt(
-        f"{_STATUS}\n{marker}",
+        _steered_follow_up_prompt(f"{_STATUS}\n\n{marker}"),
         config=start.config,
         timezone="UTC",
         sender_id=answer.requester_id,
@@ -718,6 +721,47 @@ async def test_continuation_judges_minimized_dialogue_without_posting_or_retaini
     assert len(calls) == 1
     end.message_sender.assert_not_awaited()
     assert not list(start.runtime_paths.storage_root.rglob("*.sqlite3"))
+
+
+@pytest.mark.asyncio
+async def test_continuation_judges_first_direct_assignment(continuation):
+    start, answer, _, calls, _ = continuation
+    start.envelope = replace(start.envelope, body=_TASK)
+    answer.messages = (tagged(_TASK, "$request"), answer.messages[-1])
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    [call] = calls
+    assert call["state"]["conversation"] == [
+        {"role": "user", "text": _TASK},
+        {"role": "assistant", "text": _ANSWER},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_continuation_finds_assignment_beyond_hundreds_of_non_dialogue_entries(continuation):
+    start, answer, _, calls, _ = continuation
+    task, status, proposed = answer.messages
+    skipped = (
+        RequestMessage(
+            role="assistant", text="Tool call", tool_calls=(RequestToolCall(id="1", name="read", arguments="{}"),)
+        ),
+        RequestMessage(role="tool", text="Tool result"),
+        replace(tagged("Runtime context", "$context"), is_context=True),
+        RequestMessage(role="system", text="System context"),
+    ) * 100
+    progress = tuple(RequestMessage(role="assistant", text=f"Progress {i}") for i in range(5))
+    answer.messages = (task, *skipped, *progress, status, proposed)
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    [call] = calls
+    assert [(msg["role"], msg["text"]) for msg in call["state"]["conversation"]] == [
+        ("user", _TASK),
+        *(("assistant", msg.text) for msg in progress),
+        ("user", _STATUS),
+        ("assistant", _ANSWER),
+    ]
 
 
 @pytest.mark.asyncio
@@ -796,16 +840,14 @@ async def test_continuation_only_applies_to_witnessed_standalone_human_turns(con
         "self",
         "same_event",
         "oversized",
-        "redacted",
         "outside_window",
-        "missing_current",
         "clipped",
         "deleted_between",
         "media_between",
     ],
 )
-async def test_continuation_needs_complete_current_and_prior_requester_text(continuation, prior):
-    start, answer, _, calls, _ = continuation
+async def test_continuation_omits_unavailable_or_unattributed_prior_requester_text(continuation, prior):
+    start, answer, _, calls, factory = continuation
     task, status, proposed = answer.messages
     earlier = {
         "absent": (),
@@ -814,16 +856,42 @@ async def test_continuation_needs_complete_current_and_prior_requester_text(cont
         "self": (tagged(_TASK, "$assignment", sent_by_you=True),),
         "same_event": (status,),
         "oversized": (tagged(_TASK + "x" * 17000, "$assignment"),),
-        "redacted": (tagged(_TASK + " Authorization: Bearer sk-" + "x" * 48, "$assignment"),),
-        "outside_window": (task, *(RequestMessage(role="assistant", text="Progress") for _ in range(32))),
-        "missing_current": (task,),
+        "outside_window": (task, *(RequestMessage(role="assistant", text="Progress") for _ in range(6))),
         "clipped": (tagged(_TASK + " But before you write anything…", "$assignment"),),
         "deleted_between": (task, tagged("[message deleted]", "$deleted")),
         "media_between": (task, replace(tagged("[attachments: example.pdf]", "$figure"), has_media=True)),
     }[prior]
-    if prior == "missing_current":
-        status = tagged(_STATUS, "$another-event")
     answer.messages = (*earlier, status, proposed)
+    evaluate = factory.return_value
+
+    async def negative(request):
+        return replace(await evaluate(request), decision=False)
+
+    factory.return_value = negative
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) is None
+    [call] = calls
+    assert [msg["text"] for msg in call["state"]["conversation"] if msg["role"] == "user"] == [_STATUS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["missing", "self", "redacted_current", "redacted_prior", "clipped", "media"])
+async def test_continuation_needs_safe_evidence_with_the_current_requester_event(continuation, reason):
+    start, answer, _, calls, _ = continuation
+    task, status, proposed = answer.messages
+    redacted = " Authorization: Bearer sk-" + "x" * 48
+    if reason == "redacted_prior":
+        task = tagged(_TASK + redacted, "$assignment")
+    current = {
+        "missing": tagged(_STATUS, "$another-event"),
+        "self": tagged(_STATUS, "$request", sent_by_you=True),
+        "redacted_current": tagged(_STATUS + redacted, "$request"),
+        "redacted_prior": status,
+        "clipped": tagged(_STATUS + " But wait…", "$request"),
+        "media": replace(status, has_media=True),
+    }[reason]
+    answer.messages = (task, current, proposed)
     registry = plugin_registry(start)
     await emit_collect(registry, start.event_name, start)
     assert await emit_after_answer(registry, answer) is None

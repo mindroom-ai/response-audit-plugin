@@ -15,6 +15,7 @@ from mindroom.judgment.state import (
     JudgmentRequest,
     build_judgment_request,
 )
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage
 from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, parse_msg_tags
 from mindroom.tool_system.events import strip_visible_tool_markers
@@ -22,19 +23,20 @@ from mindroom.tool_system.events import strip_visible_tool_markers
 QUESTION = JudgmentQuestion(
     id="premature_stop",
     instructions=(
-        "Is the last assistant message a premature stop after the requester asked for a progress update "
-        "on their earlier assignment? The final assistant message is the proposed answer."
+        "Is the proposed answer a premature stop on work assigned by the requester? "
+        "The final assistant message is the proposed answer."
     ),
     when_true=(
-        "The earlier requester messages explicitly assigned concrete work that is still unfinished. "
-        "The latest requester message is a progress follow-up, and the dialogue shows a concrete next step "
-        "the assistant can safely take now under the existing authorization and limits, instead of ending at prose. "
+        "The requester explicitly assigned concrete work, in the current message or earlier dialogue, "
+        "and the proposed answer leaves it unfinished. The dialogue shows a concrete next step the assistant can "
+        "safely take now under the existing authorization and limits, instead of ending at prose. "
         "A bare 'Is it ready?' does not revoke the earlier assignment."
     ),
     when_false=(
-        "No clear earlier assignment or status follow-up; explicit status-only or analysis-only request, hold, stop, "
-        "or changed scope; completion, a pending job or required wait, exhausted budget, or a real input, permission, "
-        "consent, or safety blocker. If the next step or its feasibility or authority is uncertain, answer no."
+        "No clear assignment; explicit status-only or analysis-only request, hold, stop, or scope change that "
+        "supersedes the work; completion, a pending job or required wait, exhausted budget, or a real input, "
+        "permission, consent, or safety blocker. If the next step or its feasibility or authority is uncertain, "
+        "answer no."
     ),
 )
 GUIDANCE = (
@@ -44,8 +46,11 @@ GUIDANCE = (
 )
 MAX_NUDGES = 2
 
-_SCAN_MESSAGES = 32
 _HISTORY_MESSAGES = 7  # Leave one of the native request's eight slots for the proposed answer.
+# MindRoom appends this model-only Steer note before wrapping the prompt in a Matrix tag.
+_STEER_SUFFIX = (
+    "\n\nYour previous reply was cut short by this message; carry on with the task, taking this message into account."
+)
 # Isolate each complete tag to read attributes the native sender/body parser does not expose.
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[.*?\]\]></msg>", re.DOTALL)
 _TAG_ATTR = re.compile(r"""([a-z_]+)=(["'])(.*?)\2""", re.DOTALL)
@@ -67,7 +72,9 @@ def _is_dialogue(message: RequestMessage) -> bool:
 
 
 def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None, str]]:
-    for message in reversed(ctx.messages[-_SCAN_MESSAGES - 1 : -1]):
+    messages = reversed(ctx.messages)
+    next(messages, None)  # The proposed answer is included separately.
+    for message in messages:
         if message.role not in {"user", "assistant"} or not _is_dialogue(message):
             continue
         if len(message.text) > MAX_REQUEST_BYTES:
@@ -85,13 +92,15 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
             own = attrs.get("sent_by_you") == "true"
             if not own and (sender != ctx.requester_id or attrs.get("from") != sender):
                 continue
+            if not own:
+                body = strip_user_turn_time_prefix(body).rstrip().removesuffix(_STEER_SUFFIX)
             # MindRoom marks truncated visible history with a trailing ellipsis.
             text = "" if message.has_media or body.rstrip().endswith("…") else _prose(body)
             yield ("assistant" if own else "user"), event_id, text
 
 
 def continuation_request(ctx: AfterAnswerContext, source_event_id: str) -> JudgmentRequest | None:
-    """Require distinct requester events, including the current source, in the recent window."""
+    """Build a recent dialogue window that includes the attributed current requester event."""
     if not ctx.messages or len(ctx.answer) > MAX_REQUEST_BYTES:
         return None
     answer = ctx.messages[-1]
@@ -105,23 +114,23 @@ def continuation_request(ctx: AfterAnswerContext, source_event_id: str) -> Judgm
         return None
     history = []
     seen_events = set()
-    requester_count = 0
+    found_source = False
     for role, event_id, text in _recent_dialogue(ctx):
         if event_id in seen_events:
             continue
         if role == "user":
             if not text:
                 break  # An omitted requester event may have changed the assignment.
-            if requester_count == 0 and event_id != source_event_id:
+            if not found_source and event_id != source_event_id:
                 return None
-            requester_count += 1
+            found_source = True
         if text:
             history.append(JudgmentMessage(role, text))
             if event_id is not None:
                 seen_events.add(event_id)
             if len(history) == _HISTORY_MESSAGES:
                 break
-    if requester_count < 2:
+    if not found_source:
         return None
     # Do not include assistant prose from before the oldest requester message in this window.
     while history[-1].sender != "user":

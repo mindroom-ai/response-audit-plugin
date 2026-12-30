@@ -67,8 +67,8 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 Set `premature_stop_agents: [bookkeeper]` under the plugin's `settings` to enable it for an agent named `bookkeeper`.
 Leave `agents` unset if you do not want research or custom checks after delivery.
 
-For example, after “Check the sample ledger and fix the incorrect total,” a follow-up of “Is it ready?” does not withdraw the assignment.
-If the agent proposes ending the reply with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
+For example, if an agent answers “Check the sample ledger and fix the incorrect total” with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
+A later “Is it ready?” does not withdraw that assignment and can also trigger the check if the earlier request is still visible.
 An explicit status-only request, a hold, or a genuine blocker is not a reason to continue.
 
 This sends a small window of recent text and the proposed answer to your configured judgment provider, and can add latency and model cost.

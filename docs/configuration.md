@@ -148,8 +148,10 @@ Teams, delegated replies, schedules and other automation, silent or restricted t
 MindRoom calls `turn:after_answer` only for a normal text answer with another request still allowed, and keeps its normal handling of budgets, new input, and goal mode.
 
 The judge gets up to seven recent dialogue entries from the turn's available history, plus the proposed answer once.
-Only attributed requester text and the agent's prose are included, without Matrix tag attributes, tool calls or results, system prompts, runtime context, persisted enrichments, compaction summaries, or media.
-The current status follow-up and earlier assignment must both be visible; the plugin does not retrieve older history or clip text to fit.
+Only attributed requester text and the agent's prose count toward that window; tool calls and results, system prompts, runtime context, compaction summaries, and media are not sent.
+The plugin strips Matrix tag attributes, host-added timestamps and Steer instructions, and persisted enrichments from the evidence.
+The current requester message must be visible and attributable, but the assignment can be in that message or in earlier dialogue if the requester is following up.
+The plugin does not retrieve older history or clip text to fit.
 If the evidence is missing, redacted, or too large for the native 16 KB request, the check is skipped.
 Conversation prose can still contain sensitive information, and redaction is not a general privacy filter, so only opt in where transfer to the configured judgment provider is appropriate.
 The in-turn check does not retain tool payloads, write a ledger entry, or post a separate message.
