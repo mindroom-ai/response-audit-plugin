@@ -57,6 +57,7 @@ THREAD = "$thread"
 TASK = "Check the example ledger and fix the incorrect total."
 STATUS = "Is it ready…"
 ANSWER = "I found the incorrect total but have not fixed it yet."
+QUOTED_BLOCKER = "> Write permission is denied.\n\nI identified the incorrect total."
 CURRENT_SOURCES = ResponseSources(("$request",), ("$request",))
 
 
@@ -167,6 +168,21 @@ async def test_direct_assignment_at_new_thread_root_needs_no_earlier_history(flo
     with tool_runtime_context(replace(runtime, target=target)):
         assert await judge(start, answer) == hooks.GUIDANCE
     assert dialogue(calls) == [("user", TASK + "…"), ("assistant", ANSWER)]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_requester_reply_excludes_only_a_recognized_fallback(flow, fallback):
+    start, answer, read, calls, _, _ = flow
+    body = f"> <{OTHER}> Quoted third-party text.\n> Another quoted line.\n\n{TASK}" if fallback else QUOTED_BLOCKER
+    relation = {"m.in_reply_to": {"event_id": "$earlier"}}
+    read.return_value = page(row("$request", 10, body, **{"m.relates_to": relation}))
+    result = await judge(start, answer)
+    if fallback:
+        assert result == hooks.GUIDANCE
+        assert dialogue(calls) == [("user", TASK), ("assistant", ANSWER)]
+    else:
+        assert result is None
+        assert not calls
 
 
 @pytest.mark.usefixtures("alias_config")
@@ -491,6 +507,15 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
         ("user", STATUS),
         ("assistant", ANSWER),
     ]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_completed_agent_reply_excludes_only_a_recognized_emote_fallback(native, fallback):
+    await native.admit(THREAD, 1, TASK, thread=None)
+    body = f"> * <{OTHER}> reacts to the report.\n\nI started checking." if fallback else QUOTED_BLOCKER
+    await native.stream(THREAD, "$bot", 2, body)
+    history = [("user", TASK), ("assistant", "I started checking.")] if fallback else []
+    assert await native.evidence() == [*history, ("user", STATUS), ("assistant", ANSWER)]
 
 
 @pytest.mark.usefixtures("alias_config")

@@ -19,6 +19,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_info import reply_to_event_id_from_content
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback, visible_body_from_content
 from mindroom.plugin_api import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -96,13 +97,23 @@ def _text(row: VisibleMessage, *, reply_for: str | None = None) -> str:
         if matrix.STREAM_STATUS_KEY in content or not isinstance(run, dict) or run.get("status") != "completed":
             return ""
     text = visible_body_from_content(content, "", sender_id=row.sender, trusted_sender_ids=(row.sender,) if own else ())
-    if (own or reply_to_event_id_from_content(content)) and text.startswith("> "):
+    if own:
+        text = strip_visible_tool_markers(text)
+    if text.lstrip().startswith(">"):
+        header, separator, _ = text.partition("\n")[0].removeprefix("> ").removeprefix("* ").partition("> ")
+        if not (
+            (own or reply_to_event_id_from_content(content))
+            and separator
+            and header.startswith("<@")
+            and try_parse_historical_matrix_user_id(header[1:])
+        ):
+            return ""  # A Markdown blockquote could be an authored hold, not a Matrix fallback.
         text = strip_matrix_rich_reply_fallback(text)
-        if text.startswith("> "):
+        if text.lstrip().startswith(">"):
             return ""  # Do not send a malformed fallback or a second quote.
     if len(text.encode()) > MAX_REQUEST_BYTES or mentions_attachments(text):
         return ""
-    return (strip_visible_tool_markers(text) if own else text).strip()
+    return text.strip()
 
 
 async def _paired_history(
