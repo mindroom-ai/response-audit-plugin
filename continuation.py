@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
 from mindroom import constants
 from mindroom import matrix_content_keys as matrix
 from mindroom.attachments.storage import mentions_attachments
@@ -18,8 +21,12 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_info import reply_to_event_id_from_content
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback, visible_body_from_content
 from mindroom.plugin_api import MessageTarget
+from mindroom.reply_lifecycle import WriteStage
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import strip_visible_tool_markers
+
+if TYPE_CHECKING:
+    from mindroom.event_journal.store import PrincipalStore
 
 QUESTION = JudgmentQuestion(
     id="premature_stop",
@@ -81,7 +88,7 @@ def _text(row: VisibleMessage, *, own: bool = False) -> str:
         if matrix.STREAM_STATUS_KEY in content or not isinstance(run, dict) or run.get("status") != "completed":
             return ""
     text = visible_body_from_content(content, "", sender_id=row.sender, trusted_sender_ids=(row.sender,) if own else ())
-    if reply_to_event_id_from_content(content) and text.startswith("> "):
+    if (own or reply_to_event_id_from_content(content)) and text.startswith("> "):
         text = strip_matrix_rich_reply_fallback(text)
         if text.startswith("> "):
             return ""  # Do not send a malformed fallback or a second quote.
@@ -90,12 +97,40 @@ def _text(row: VisibleMessage, *, own: bool = False) -> str:
     return (strip_visible_tool_markers(text) if own else text).strip()
 
 
-def continuation_request(
+async def _reply_target(row: VisibleMessage, store: PrincipalStore | None) -> str | None:
+    content = row.content
+    if row.revision_event_id != row.logical_event_id:
+        # Replacements do not carry the original relation. Read the acknowledged create, never its prose.
+        if store is None or (reply := await store.replies.for_event(row.logical_event_id)) is None:
+            return None
+        if (reply.room_id, reply.thread_id) != (row.room_id, row.thread_id):
+            return None
+        span = await store.replies.span(reply.last_span_id)
+        if span is None:
+            return None
+        delivery = await store.load_matrix_delivery(delivery_id=span.delivery_id, stage=WriteStage.INITIAL)
+        if (
+            delivery is None
+            or delivery.edits_event_id is not None
+            or (delivery.reply_id, delivery.acknowledged_event_id) != (reply.reply_id, row.logical_event_id)
+            or (delivery.room_id, delivery.thread_id) != (row.room_id, row.thread_id)
+            or delivery.payload is None
+        ):
+            return None
+        content = delivery.payload
+    relation = content.get("m.relates_to")
+    if not isinstance(relation, Mapping) or relation.get("is_falling_back", False) is not False:
+        return None
+    return reply_to_event_id_from_content(content)
+
+
+async def continuation_request(
     page: ConversationPage,
     target: MessageTarget,
     requester: str,
     agent: str,
     answer: str,
+    store: PrincipalStore | None,
 ) -> JudgmentRequest | None:
     """Take an ordered clean suffix through the witnessed, unedited human source."""
     thread = target.resolved_thread_id
@@ -123,8 +158,8 @@ def continuation_request(
             else:
                 history.clear()  # An opaque requester message may revoke older authority.
                 human_ids.clear()
-        elif row.sender == agent and reply_to_event_id_from_content(row.content) in human_ids:
-            if text := _text(row, own=True):
+        elif row.sender == agent and human_ids and (text := _text(row, own=True)):
+            if await _reply_target(row, store) in human_ids:
                 if row.revision_ts > current.created_ts:
                     return None
                 history.append(JudgmentMessage("assistant", text))

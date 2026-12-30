@@ -29,6 +29,7 @@ class Capture:
     tools: list[dict[str, object]] = field(default_factory=list)
     complete: bool = True
     size: int = 0
+    nudges: int = 0  # This turn can span multiple host RunRecords.
 
     def record(self, name: str, arguments: dict[str, object], result: object, *, failed: bool, blocked: bool) -> None:
         """Refuse oversized/unsupported evidence rather than silently truncate it."""

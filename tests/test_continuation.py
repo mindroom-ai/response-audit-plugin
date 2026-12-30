@@ -4,33 +4,38 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import nio
 import pytest
 from conftest import hooks
+from mindroom import reply_lifecycle as rl
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import AGENT_AUTHORED_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import (
     ConversationCursor,
     ConversationPage,
-    EventClass,
-    EventKind,
-    InboundEvent,
     RefreshRequest,
     VisibleMessage,
 )
-from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.execution import emit_after_answer, emit_collect
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.matrix_content_keys import (
     INLINE_MEDIA_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
     STREAM_VISIBLE_BODY_KEY,
     UNREADABLE_SIDECAR_NOTICE,
 )
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage, ToolRuntimeContext
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.reply_scope import Presentation, encode_presentation
+from mindroom.response_sources import ResponseSources
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
@@ -284,6 +289,17 @@ async def test_ineligible_turn_does_not_read_or_judge(flow, reason):
     assert not calls
 
 
+async def test_nudge_cap_survives_model_switch_in_same_turn(flow):
+    start, answer, read, calls, _, _ = flow
+    assert await judge(start, answer) == hooks.GUIDANCE
+    assert await judge(start, replace(answer, continuations=1), witness=False) == hooks.GUIDANCE
+    # A new RunRecord starts its own counter, but this is still the same Matrix turn.
+    read.reset_mock()
+    assert await judge(start, replace(answer, continuations=0), witness=False) is None
+    assert len(calls) == 2
+    read.assert_not_awaited()
+
+
 async def test_judgment_window_counts_only_relevant_entries(flow):
     start, answer, read, calls, _, _ = flow
     prior = tuple(row(f"$input{i}", i, f"Requester note {i}") for i in range(1, 9))
@@ -319,52 +335,121 @@ async def test_stale_or_unsuccessful_judgment_does_not_continue(flow, ending):
     assert len(calls) == 1
 
 
-async def test_native_reader_includes_root_and_latest_edit_without_hydration(tmp_path, flow):
+@pytest.mark.parametrize("relation", ["explicit", "fallback", "other-target", "no-local-owner"])
+async def test_native_reader_uses_latest_edit_with_original_reply_relation(tmp_path, flow, relation):
     start, answer, _, calls, _, runtime = flow
     journal = EventJournalStore.open_sqlite(tmp_path / "synthetic.sqlite3")
-    principal = journal.principal("research-synthetic")
+    principal = journal.principal(journal_principal_id("research", BOT))
     reader = ConversationReader(principal, None)
 
-    async def admit(event_id, thread, ts, text, **content):
-        body = {"msgtype": "m.text", "body": text, **content}
-        await principal.admit(
-            InboundEvent(
-                event_id=event_id,
-                room_id=ROOM,
-                sender=HUMAN,
-                origin_server_ts=ts,
-                thread_id=thread,
-                kind=EventKind.MESSAGE,
-                event_class=EventClass.ACTIONABLE,
-                source={"content": body},
-            ),
-            ProjectedEvent(
-                event_id=event_id,
-                room_id=ROOM,
-                sender=HUMAN,
-                origin_server_ts=ts,
-                thread_id=thread,
-                content=body,
-                redacts_event_id=None,
-            ),
+    def ingress(event_id, ts, content, sender=HUMAN):
+        views = ingestion_timeline_views(
+            room_id=ROOM,
+            source={
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": sender,
+                "origin_server_ts": ts,
+                "content": content,
+            },
+            provenance=nio.TimelineEventProvenance.LIVE,
         )
+        assert views is not None and views[1] is not None
+        return views
 
     try:
-        await admit("$elsewhere", None, 1, "Room-wide assignment outside this thread.")
-        await admit(THREAD, None, 2, "Stale assignment")
-        await admit(
-            "$edit-root",
-            None,
-            3,
-            "* " + TASK,
-            **{
-                "m.relates_to": {"rel_type": "m.replace", "event_id": THREAD},
-                "m.new_content": {"msgtype": "m.text", "body": TASK},
-            },
+        await principal.admit(*ingress("$elsewhere", 1, build_message_content("Out-of-thread assignment.")))
+        await principal.admit(*ingress(THREAD, 2, build_message_content("Stale assignment")))
+        await principal.admit(*ingress("$edit-root", 3, build_matrix_edit_content(THREAD, build_message_content(TASK))))
+        source = "$assignment"
+        await principal.admit(
+            *ingress(
+                source,
+                4,
+                build_message_content("Use the April sheet.", thread_event_id=THREAD, reply_to_event_id=THREAD),
+            )
         )
-        await admit("$request", THREAD, 10, STATUS)
-        with tool_runtime_context(replace(runtime, conversation_reader=reader)):
-            assert await judge(start, answer) == hooks.GUIDANCE
-        assert dialogue(calls) == [("user", TASK), ("user", STATUS), ("assistant", ANSWER)]
+        placeholder = build_message_content(
+            "Still streaming…",
+            thread_event_id=THREAD,
+            reply_to_event_id={"fallback": None, "other-target": "$elsewhere"}.get(relation, source),
+            latest_thread_event_id=source,
+            extra_content={STREAM_STATUS_KEY: STREAM_STATUS_PENDING},
+        )
+        created, create_projection = ingress("$bot", 5, placeholder, BOT)
+        if relation != "no-local-owner":
+            await principal.replies.write_generation("test-generation")
+            claimed = await principal.replies.claim(
+                rl.ClaimRequest(
+                    span_id="synthetic-span",
+                    delivery_id=source,
+                    sources=ResponseSources((source,), (source,)),
+                    bot_generation="test-generation",
+                    now_ns=1,
+                    membership_epoch=await principal.membership_epoch(ROOM),
+                    new_reply_id="synthetic-reply",
+                    entity_name="research",
+                    room_id=ROOM,
+                    thread_id=THREAD,
+                    empty_presentation=encode_presentation(Presentation()),
+                )
+            )
+            span = claimed.transition.claimed
+            assert span is not None
+            initial = await principal.enqueue_reply_row(
+                ReplyRowRequest(
+                    span.reply_id,
+                    span.span_id,
+                    lambda reply, span: rl.enqueue_initial(
+                        reply,
+                        span,
+                        shown=reply.presentation,
+                        placeholder_only=True,
+                        prepared_revision=reply.revision,
+                        now_ns=2,
+                    ),
+                    placeholder_only=True,
+                    stage=rl.WriteStage.INITIAL,
+                ),
+                PreparedReplyRow(payload=placeholder),
+            )
+            assert initial is not None
+            assert await principal.claim_matrix_delivery(delivery_id=source, stage=rl.WriteStage.INITIAL)
+            await principal.acknowledge_matrix_delivery(
+                delivery_id=source,
+                stage=rl.WriteStage.INITIAL,
+                event_id="$bot",
+                delivered_projections=(create_projection,),
+            )
+        # Even a sync echo of the placeholder keeps no replay payload. The edit replaces its visible content.
+        await principal.admit(created, create_projection)
+        admitted = await principal.load_event("$bot")
+        assert admitted is not None and not admitted.source
+        latest = "Please wait for the approval before changing the total."
+        replacement = build_message_content(
+            latest,
+            thread_event_id=THREAD,
+            reply_to_event_id=source,
+            extra_content={STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED},
+        )
+        await principal.admit(*ingress("$edit-bot", 6, build_matrix_edit_content("$bot", replacement), BOT))
+        await principal.admit(
+            *ingress("$request", 10, build_message_content(STATUS, thread_event_id=THREAD, reply_to_event_id="$bot"))
+        )
+        [visible] = [
+            row for row in (await reader.read(room_id=ROOM, thread_id=THREAD, limit=50)).messages if row.sender == BOT
+        ]
+        assert visible.revision_event_id == "$edit-bot" and visible.content["body"] == latest
+        assert "m.relates_to" not in visible.content
+        with tool_runtime_context(replace(runtime, conversation_reader=reader, membership=principal)):
+            await judge(start, answer)
+        expected = [("assistant", latest)] if relation == "explicit" else []
+        assert dialogue(calls) == [
+            ("user", TASK),
+            ("user", "Use the April sheet."),
+            *expected,
+            ("user", STATUS),
+            ("assistant", ANSWER),
+        ]
     finally:
         await journal.close()

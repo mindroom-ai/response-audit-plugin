@@ -33,7 +33,8 @@ plugins:
         - id: units
           instructions: >-
             Does the answer give physical measurements without the units needed
-            to interpret them? Do not flag dimensionless quantities.
+            to interpret them?
+            Do not flag dimensionless quantities.
           feedback: Add the missing measurement units and verify their consistency.
 ```
 
@@ -58,7 +59,8 @@ Changing check settings takes effect through MindRoom's normal plugin config rel
 
 Omit `settings.judgment` to inherit `judgments.default`.
 An unknown alias or an omitted alias with no `judgments.default` logs a warning and skips the audit without claiming the response in SQLite.
-There is no implicit OpenAI fallback. To stop auditing, disable the plugin or hook rather than setting `judgment: disabled`.
+There is no implicit OpenAI fallback.
+To stop auditing, disable the plugin or hook rather than setting `judgment: disabled`.
 
 The OpenAI Decisions backend shown in the [quick start](../README.md#quick-start) uses the instance's OpenAI API key, from `OPENAI_API_KEY` or the dashboard.
 The example sets `timeout_seconds: 5` because slow periods can exceed MindRoom's 1.5-second probability backend default, and a timeout produces no finding.
@@ -98,14 +100,11 @@ Each configured check makes one sequential judgment call, with no application-le
 All backends reuse MindRoom's shared per-agent and process capacity limits.
 The after-response hook has a 30-second total timeout; each backend call also has its configured deadline.
 
-## Upgrading
-
-The continuation check now uses MindRoom's local conversation projection instead of replayed model prompts.
-No new backend, permission, or data migration is required on `v2026.12.644` or later.
-`premature_stop_agents` still defaults to `[]` and can send earlier dialogue even when `agents` is unset.
+## Upgrading older after-delivery configurations
 
 Move the fields from an old inline `judgment` object to a named entry under top-level `judgments:`, except for `threshold`, which now goes next to `judgment` in the plugin's `settings`.
-Set `settings.judgment` to the new alias. If you relied on the old implicit OpenAI Decisions backend, define and select the backend shown in the [quick start](../README.md#quick-start), or define it as `judgments.default` and omit `settings.judgment`.
+Set `settings.judgment` to the new alias.
+If you relied on the old implicit OpenAI Decisions backend, define and select the backend shown in the [quick start](../README.md#quick-start), or define it as `judgments.default` and omit `settings.judgment`.
 
 When upgrading from a version with the `citations` and `source_use` checks, remove `source_tools` and any `requires_source_tools` from the plugin settings, or every audit fails validation.
 When upgrading from `response-audit-jev-plugin`, install `response-audit-plugin` and update the `path:` in `config.yaml`; the old checkout and the old state directory, `mindroom_data/plugins/response-audit-jev/`, can be deleted, since the plugin now keeps its state in `mindroom_data/plugins/response-audit/`.
@@ -146,15 +145,17 @@ The ledger is retained until its state directory is removed; it stores no messag
 
 ## In-turn Evidence and Limits
 
-`premature_stop_agents` is independent of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
+`premature_stop_agents` defaults to `[]` independently of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
 It runs only for a witnessed direct human Matrix turn from an opted-in standalone agent.
 Teams, delegated replies, automation, silent or restricted turns, and turns without a live source capture are skipped.
 The in-memory source capture shares the existing 128-turn limit and one-hour TTL; it holds IDs, not dialogue, and is lost on restart.
-MindRoom calls `turn:after_answer` only for a normal answer with another request still allowed and retains its own budget, approval and waiting-input rules.
+MindRoom offers `turn:after_answer` for normal answers when another model request is allowed; its budget, approval and waiting-input rules still apply.
 
 The plugin reads a page of at most 50 visible events from the current conversation's local projection, without pagination, hydration, network history reads, or fork-parent traversal.
 It uses the current physical requester's text and up to six older dialogue entries through that source, then adds the proposed answer once.
-Earlier entries can include the agent's clean completed replies linked to that requester's messages, but not other participants, automated traffic, media, rich-reply fallbacks, or tool traces.
+Earlier entries can include the agent's clean completed replies linked to that requester's messages, but not other participants, automated traffic, media, rich-reply quotes, or tool traces.
+For an edited reply, the text comes from its latest visible revision and the reply target must come from its acknowledged create in the agent's local delivery store.
+A thread fallback or missing local create does not prove a reply target.
 The older assignment can still be visible after a tool-heavy reply because model replay does not set this window.
 A missing or changed source, a newer requester message or revision, or pending revision repair skips the check.
 An opaque requester message or a reported history gap prevents using evidence before it, and a cold or short local projection can miss an earlier assignment.
@@ -169,7 +170,9 @@ When evidence is uncertain, a backend abstains or fails, or the turn is no longe
 This is a best-effort text check, not proof of the agent's progress or permissions, and the fixed nudge grants no authority.
 
 Each check may add a judgment call, with a five-second evidence and inference deadline inside a six-second hook timeout.
-A positive judgment may lead to more model calls within the turn's existing limits, with at most two nudges per turn.
+The plugin can request at most two nudges per turn across model attempts.
+The hook does not expose the host's remaining tool-call budget, so a nudge can spend a spare model request even after the host will admit no further tools.
+MindRoom still enforces its hard limits; leave this check off for agents that routinely exhaust their tool budget unless an extra model-only pass is useful.
 With streaming, prose may already have appeared before a nudge; continuation stays in the same reply and does not retract earlier text.
 
 ## Evaluation

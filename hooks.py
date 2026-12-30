@@ -128,7 +128,7 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
     prune()
     key = _capture_key(ctx, ctx.agent_name, ctx.room_id)
     capture = captures.get(key)
-    if capture is None or capture.continuation_source is None:
+    if capture is None or capture.continuation_source is None or capture.nudges >= MAX_NUDGES:
         return
     requester, target = capture.continuation_source
     settings = AuditSettings.model_validate(ctx.settings)
@@ -149,13 +149,13 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
         return
 
     def active() -> bool:
-        return ctx.is_active() and captures.get(key) is capture
+        return ctx.is_active() and capture.nudges < MAX_NUDGES and captures.get(key) is capture
 
     async def read_evidence():
         page = await runtime.conversation_reader.read(
             room_id=ctx.room_id, thread_id=runtime.resolved_thread_id, limit=PAGE_LIMIT
         )
-        return continuation_request(page, target, requester, agent, answer)
+        return await continuation_request(page, target, requester, agent, answer, runtime.membership)
 
     try:
         async with asyncio.timeout(5) as deadline:
@@ -173,6 +173,7 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
                 return
         if not deadline.expired() and active():
             ctx.continue_with(GUIDANCE)
+            capture.nudges += 1
     except Exception:
         return  # Provider or projection errors may contain private evidence; don't swallow cancellation.
 
