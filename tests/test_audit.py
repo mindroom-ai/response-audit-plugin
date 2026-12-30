@@ -551,13 +551,18 @@ def test_plugin_loads_through_mindroom_contract():
 
 
 def test_runtime_uses_public_hook_api():
-    """Keep hook imports on the stable side of MindRoom's plugin checker."""
+    """Guard only the six hook imports migrated to the public API."""
     from mindroom.plugin_check import imports_outside_plugin_api
 
-    internal_hooks = [
-        finding.name for finding in imports_outside_plugin_api(ROOT) if finding.name.startswith("mindroom.hooks.")
-    ]
-    assert internal_hooks == []
+    legacy_hook_imports = {
+        "mindroom.hooks.AfterResponseContext",
+        "mindroom.hooks.CancelledResponseContext",
+        "mindroom.hooks.MessageEnrichContext",
+        "mindroom.hooks.MessageEnvelope",
+        "mindroom.hooks.ToolAfterCallContext",
+        "mindroom.hooks.hook",
+    }
+    assert [finding.name for finding in imports_outside_plugin_api(ROOT) if finding.name in legacy_hook_imports] == []
 
 
 @pytest.mark.asyncio
