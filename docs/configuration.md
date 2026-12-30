@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+Requires MindRoom `v2026.12.644` or later (plugin API `1.73`).
 
 ## Default Check
 
@@ -39,7 +39,8 @@ plugins:
 
 | Setting | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `agents` | list of names | `[]` | Agents enabled for audits; maximum 100 |
+| `agents` | list of names | `[]` | Standalone agents enabled for after-delivery audits; maximum 100 |
+| `premature_stop_agents` | list of names | `[]` | Standalone agents enabled for the fixed in-turn check; maximum 100 |
 | `judgment` | alias string (optional) | `judgments.default` | Alias under top-level [`judgments:`](https://docs.mindroom.chat/configuration/threads/#judgment-backends); `"disabled"` is rejected |
 | `threshold` | number from 0 to 1 | `0.8` | Minimum probability for `openai_decisions` and `typesafe`; ignored by `llm` |
 | `checks` | list | The `research` check | Between 1 and 8 checks, with unique IDs |
@@ -117,7 +118,7 @@ Credentials detected by MindRoom's redaction rules cause the entire audit to be 
 Those rules are not a general personal-data filter; message and tool contents may contain sensitive information.
 Only enable this plugin where that data transfer is appropriate.
 
-The plugin watches `message:enrich`, `tool:after_call`, `message:after_response`, and `message:cancelled`.
+The after-delivery audit watches `message:enrich`, `tool:after_call`, `message:after_response`, and `message:cancelled`.
 It uses public hooks and adds no new core hook or agent tool.
 It does not browse citations itself and cannot prove factual correctness.
 The judge sees only the audited message, the names of shared files, and this turn's tool calls, so facts from earlier messages or lookups in the thread, the agent's instructions, context files, or memory, provider-native tools, or delegated work can draw a follow-up, and a fact added beside a shared file can be credited to that file.
@@ -138,6 +139,29 @@ A local SQLite ledger stores only agent, room and response-event identifiers und
 It claims an audit before inference, ensuring **at most one attempt per response**, including replay and restart.
 Delivery is best effort: a crash, timeout, or send failure can lose a correction, and the plugin does not retry it.
 The ledger is retained until its state directory is removed; it stores no message bodies or tool results.
+
+## In-turn Evidence and Limits
+
+`premature_stop_agents` is independent of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
+It runs only for a witnessed, direct interactive Matrix reply to a human from an opted-in standalone agent.
+Teams, delegated replies, schedules and other automation, silent or restricted turns, and turns without a captured source are skipped.
+MindRoom calls `turn:after_answer` only for a normal text answer with another request still allowed, and keeps its normal handling of budgets, new input, and goal mode.
+
+The judge gets up to seven recent dialogue entries from the turn's available history, plus the proposed answer once.
+Only attributed requester text and the agent's prose are included, without Matrix tag attributes, tool calls or results, system prompts, runtime context, persisted enrichments, compaction summaries, or media.
+The current status follow-up and earlier assignment must both be visible; the plugin does not retrieve older history or clip text to fit.
+If the evidence is missing, redacted, or too large for the native 16 KB request, the check is skipped.
+Conversation prose can still contain sensitive information, and redaction is not a general privacy filter, so only opt in where transfer to the configured judgment provider is appropriate.
+The in-turn check does not retain tool payloads, write a ledger entry, or post a separate message.
+
+The judge should ask the agent to continue only when it can identify unfinished assigned work and a concrete step that is safe and already authorized.
+An explicit status-only or analysis-only request, hold, stop, changed scope, completion, a pending job or required wait, or a real input, consent, permission, safety, or budget blocker means no nudge.
+When evidence is uncertain, a backend abstains or fails, or the turn is no longer active, the reply proceeds normally.
+This is a best-effort text check, not proof of the agent's progress or permissions, and the fixed nudge grants no authority.
+
+Each check may add a judgment call with a five-second inference deadline inside a six-second hook timeout.
+A positive judgment may lead to more model calls within the turn's existing limits, with at most two nudges per turn.
+With streaming, prose may already have appeared before a nudge; continuation stays in the same reply and does not retract earlier text.
 
 ## Evaluation
 
@@ -166,5 +190,5 @@ uv run --project ../mindroom pre-commit run --all-files
 ```
 
 On NixOS, run these inside the MindRoom `shell.nix` environment.
-CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.11.771`.
+CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.12.644`.
 Tests exercise real hook contexts and mock the provider/network boundary; they do not establish live judgment accuracy or a calibrated threshold.

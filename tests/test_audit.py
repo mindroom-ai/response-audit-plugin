@@ -1,4 +1,4 @@
-"""Behavioral contracts for post-response audits through public MindRoom hooks."""
+"""Behavioral contracts for response audits through MindRoom hooks."""
 
 from __future__ import annotations
 
@@ -8,12 +8,15 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.execution_preparation import render_current_prompt
 from mindroom.hooks import (
     AfterResponseContext,
     CancelledResponseContext,
@@ -29,8 +32,14 @@ from mindroom.hooks import (
     TurnOrigin,
     TurnTrust,
 )
+from mindroom.hooks.execution import emit, emit_after_answer, emit_collect
 from mindroom.judgment.answers import JudgmentResult
 from mindroom.message_target import MessageTarget
+from mindroom.plugin_api import AfterAnswerContext, RequestMessage, RequestToolCall
+from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext
+from mindroom.turn_restrictions import TurnRestrictions
 from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +132,7 @@ def tool(start, **kwargs):
         config=start.config,
         runtime_paths=start.runtime_paths,
         correlation_id=start.correlation_id,
+        turn_id=start.turn_id,
         plugin_name=start.plugin_name,
     )
     return ToolAfterCallContext(**(fields | kwargs))
@@ -541,10 +551,11 @@ def test_plugin_loads_through_mindroom_contract():
 
     result = check_plugin(ROOT)
     assert result.name == "response-audit"
-    assert json.loads((ROOT / "mindroom.plugin.json").read_text())["mindroom_plugin_api"] == "1.43"
+    assert json.loads((ROOT / "mindroom.plugin.json").read_text())["mindroom_plugin_api"] == "1.73"
     assert result.hook_names == (
         "audit-response",
         "begin-response-audit",
+        "catch-premature-stop",
         "discard-response-audit",
         "record-audit-tool",
     )
@@ -580,3 +591,317 @@ async def test_delivery_failure_is_not_retried(turn):
     await hooks.audit_response(end)
     end.message_sender.assert_awaited_once()
     assert len(calls) == 1
+
+
+_TASK = "Check the example ledger and fix the incorrect total."
+_STATUS = "Is it ready?"
+_ANSWER = "I found the incorrect total but have not fixed it yet."
+
+
+def tagged(body, event_id, sender="@human:example.org", **attrs):
+    return RequestMessage(role="user", text=render_msg_tag(sender=sender, body=body, event_id=event_id, **attrs))
+
+
+@pytest.fixture
+def continuation(turn):
+    start, end, calls, factory = turn
+    start.settings.clear()
+    start.settings.update(premature_stop_agents=["research"])
+    start.turn_id = end.turn_id = "reply-turn"
+    start.envelope = replace(start.envelope, body=_STATUS, origin=replace(start.envelope.origin, _human_authored=True))
+    end.result = replace(end.result, envelope=start.envelope)
+    answer = AfterAnswerContext(
+        config=start.config,
+        runtime_paths=start.runtime_paths,
+        correlation_id=start.correlation_id,
+        turn_id=start.turn_id,
+        agent_name=start.envelope.agent_name,
+        room_id=start.envelope.room_id,
+        thread_id=start.envelope.target.resolved_thread_id,
+        requester_id=start.envelope.requester_id,
+        session_id=start.envelope.target.session_id,
+        messages=(
+            tagged(_TASK, "$assignment"),
+            tagged(_STATUS, "$request"),
+            RequestMessage(role="assistant", text=_ANSWER),
+        ),
+        answer=_ANSWER,
+        continuations=0,
+        message_sender=start.message_sender,
+        _hook_registry_state=start._hook_registry_state,
+    )
+    runtime = ToolRuntimeContext(
+        agent_name=answer.agent_name,
+        target=start.envelope.target,
+        requester_id=answer.requester_id,
+        config=start.config,
+        runtime_paths=start.runtime_paths,
+        turn_id=start.turn_id,
+        _matrix_reply_available=True,
+        client=None,
+        plugins=None,
+        conversation_reader=None,
+        relations=None,
+    )
+    with tool_runtime_context(runtime):
+        yield start, answer, end, calls, factory
+
+
+def plugin_registry(start):
+    registry = HookRegistry.from_plugins(
+        [
+            SimpleNamespace(
+                name=start.plugin_name,
+                entry_config=PluginEntryConfig(path="response-audit", settings=start.settings),
+                plugin_order=0,
+                discovered_hooks=tuple(cb for cb in vars(hooks).values() if callable(cb)),
+                discovered_automations=(),
+            ),
+        ]
+    )
+    start._hook_registry_state.registry = registry
+    return registry
+
+
+@pytest.mark.asyncio
+async def test_continuation_judges_minimized_dialogue_without_posting_or_retaining_tools(continuation):
+    start, answer, end, calls, factory = continuation
+    marker = "<mindroom_message_context>persisted private detail</mindroom_message_context>"
+    task, status, proposed = answer.messages
+    current = render_current_prompt(
+        f"{_STATUS}\n{marker}",
+        config=start.config,
+        timezone="UTC",
+        sender_id=answer.requester_id,
+        timestamp_ms=None,
+        event_id="$request",
+        structured=False,
+        member_display_names={answer.requester_id: "Example Name"},
+    )
+    answer.messages = (
+        RequestMessage(role="system", text="private system"),
+        replace(task, text=f"{task.text}\n{marker}"),
+        tagged("I found a discrepancy.", "$progress", sender="@research:example.org", sent_by_you=True),
+        RequestMessage(role="assistant", text="I'm checking the entries.\n\n🔧 `fetch` [1]"),
+        tagged("Another person's request", "$other", sender="@other:example.org"),
+        tagged("A private filename [attachments: private.pdf]", "$attachment", sender="@other:example.org"),
+        RequestMessage(
+            role="assistant",
+            text="private tool preamble",
+            tool_calls=(RequestToolCall(id="1", name="read", arguments='{"file":"private.txt"}'),),
+        ),
+        RequestMessage(role="tool", text="private tool output"),
+        replace(tagged("private compacted history", "$summary"), is_context=True),
+        replace(tagged("private image caption", "$image", sent_by_you=True), has_media=True),
+        replace(status, text=current),
+        proposed,
+    )
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    await emit(registry, "tool:after_call", tool(start, result="private tool result"))
+    assert not any(capture.tools for capture in hooks.captures.values())
+    guidance = await emit_after_answer(registry, answer)
+    assert isinstance(guidance, str) and "next safe step" in guidance
+    [call] = calls
+    assert call["question"]["id"] == "premature_stop"
+    assert [(msg["role"], msg["text"]) for msg in call["state"]["conversation"]] == [
+        ("user", _TASK),
+        ("assistant", "I found a discrepancy."),
+        ("assistant", "I'm checking the entries."),
+        ("user", _STATUS),
+        ("assistant", _ANSWER),
+    ]
+    assert factory.call_args.kwargs["owner"] == f"{start.runtime_paths.storage_root}:research"
+    assert factory.call_args.kwargs["threshold"] == 0.8
+    await emit(registry, end.event_name, end)
+    assert await emit_after_answer(registry, answer) is None
+    assert len(calls) == 1
+    end.message_sender.assert_not_awaited()
+    assert not list(start.runtime_paths.storage_root.rglob("*.sqlite3"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "audit_only",
+        "unwitnessed",
+        "no_turn_id",
+        "child",
+        "other_turn",
+        "other_agent",
+        "other_requester",
+        "team",
+        "hook",
+        "routed_schedule",
+        "silent",
+        "restricted",
+        "not_human",
+        "no_reply",
+        "detached",
+        "late_restriction",
+    ],
+)
+async def test_continuation_only_applies_to_witnessed_standalone_human_turns(continuation, reason):
+    start, answer, _, calls, _ = continuation
+    if reason == "audit_only":
+        start.settings.update(agents=["research"], premature_stop_agents=[])
+    if reason == "no_turn_id":
+        start.turn_id = answer.turn_id = None
+    if reason == "child":
+        answer.parent_turn_id = start.turn_id
+    if reason == "other_turn":
+        answer.turn_id = "self-copy"
+    if reason == "other_agent":
+        answer.agent_name = "other"
+    if reason == "other_requester":
+        answer.requester_id = "@other:example.org"
+    if reason == "team":
+        start.target_member_names = ("research",)
+    overrides = {
+        "hook": {"intent": TurnIntent.HOOK_DISPATCH, "source_kind": "hook_dispatch"},
+        "routed_schedule": {
+            "intent": TurnIntent.ROUTER_HANDOFF,
+            "source_kind": "scheduled",
+            "automation_origin": "scheduled",
+        },
+        "silent": {"silent": True},
+        "restricted": {"restrictions": TurnRestrictions(no_tools=True)},
+        "not_human": {"_human_authored": False},
+    }
+    if reason in overrides:
+        start.envelope = replace(start.envelope, origin=replace(start.envelope.origin, **overrides[reason]))
+    registry = plugin_registry(start)
+    if reason != "unwitnessed":
+        await emit_collect(registry, start.event_name, start)
+    runtime = get_tool_runtime_context()
+    if reason == "no_reply":
+        runtime = replace(runtime, _matrix_reply_available=False)
+    elif reason == "detached":
+        runtime = None
+    elif reason == "late_restriction":
+        runtime = replace(runtime, turn_restrictions=TurnRestrictions(no_tools=True))
+    with tool_runtime_context(runtime):
+        assert await emit_after_answer(registry, answer) is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prior",
+    [
+        "absent",
+        "untagged",
+        "other_sender",
+        "self",
+        "same_event",
+        "oversized",
+        "redacted",
+        "outside_window",
+        "missing_current",
+        "clipped",
+        "deleted_between",
+        "media_between",
+    ],
+)
+async def test_continuation_needs_complete_current_and_prior_requester_text(continuation, prior):
+    start, answer, _, calls, _ = continuation
+    task, status, proposed = answer.messages
+    earlier = {
+        "absent": (),
+        "untagged": (RequestMessage(role="user", text=_TASK),),
+        "other_sender": (tagged(_TASK, "$assignment", sender="@other:example.org"),),
+        "self": (tagged(_TASK, "$assignment", sent_by_you=True),),
+        "same_event": (status,),
+        "oversized": (tagged(_TASK + "x" * 17000, "$assignment"),),
+        "redacted": (tagged(_TASK + " Authorization: Bearer sk-" + "x" * 48, "$assignment"),),
+        "outside_window": (task, *(RequestMessage(role="assistant", text="Progress") for _ in range(32))),
+        "missing_current": (task,),
+        "clipped": (tagged(_TASK + " But before you write anything…", "$assignment"),),
+        "deleted_between": (task, tagged("[message deleted]", "$deleted")),
+        "media_between": (task, replace(tagged("[attachments: example.pdf]", "$figure"), has_media=True)),
+    }[prior]
+    if prior == "missing_current":
+        status = tagged(_STATUS, "$another-event")
+    answer.messages = (*earlier, status, proposed)
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending", ["status_only", "abstain", "failed", "timeout", "exception", "reload", "cancelled", "task_cancelled"]
+)
+async def test_passes_without_a_successful_active_judgment(continuation, ending):
+    start, answer, end, _, factory = continuation
+    registry = plugin_registry(start)
+    if ending == "status_only":
+        task, _, proposed = answer.messages
+        answer.messages = (task, tagged("Is it ready? Just report the status.", "$request"), proposed)
+
+    async def evaluate(request):
+        if ending == "task_cancelled":
+            raise asyncio.CancelledError
+        if ending == "timeout":
+            raise TimeoutError
+        if ending == "exception":
+            raise RuntimeError("private provider details")
+        if ending == "reload":
+            start._hook_registry_state.registry = HookRegistry.empty()
+        if ending == "cancelled":
+            await emit(
+                registry,
+                "message:cancelled",
+                CancelledResponseContext(
+                    event_name="message:cancelled",
+                    config=start.config,
+                    runtime_paths=start.runtime_paths,
+                    correlation_id=start.correlation_id,
+                    turn_id=start.turn_id,
+                    info=CancelledResponseInfo(start.envelope),
+                ),
+            )
+        decision, failure = {"status_only": (False, None), "abstain": (None, None), "failed": (True, "timeout")}.get(
+            ending, (True, None)
+        )
+        return JudgmentResult(decision, None, failure, "test", 0, None, None, request.state_bytes)
+
+    factory.return_value = evaluate
+    await emit_collect(registry, start.event_name, start)
+    if ending == "task_cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await emit_after_answer(registry, answer)
+    else:
+        assert await emit_after_answer(registry, answer) is None
+    assert factory.called
+    end.message_sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_two_nudges_max_and_one_final_research_audit(continuation):
+    start, answer, end, calls, factory = continuation
+    start.settings["agents"] = ["research"]
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, replace(answer, continuations=2)) is None
+    factory.assert_not_called()
+    # Even if the host's count resets, the capture still observes both nudges.
+    assert await emit_after_answer(registry, answer)
+    assert await emit_after_answer(registry, answer)
+    assert await emit_after_answer(registry, answer) is None
+    await emit(
+        registry,
+        "tool:after_call",
+        tool(start, parent_turn_id=start.turn_id, turn_id="self-copy", result="child detail"),
+    )
+    await emit(registry, "tool:after_call", tool(start))
+    await emit(registry, end.event_name, end)
+    await emit(registry, end.event_name, end)
+    assert [call["question"]["id"] for call in calls] == ["premature_stop", "premature_stop", "research"]
+    evidence = json.loads(calls[-1]["state"]["conversation"][0]["text"])
+    assert [call["result"] for call in evidence["tools"]] == [
+        "Official report: value 42 (https://data.example.org/report)"
+    ]
+    end.message_sender.assert_awaited_once()

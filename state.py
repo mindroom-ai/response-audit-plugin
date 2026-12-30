@@ -15,13 +15,16 @@ from mindroom.judgment.state import MAX_REQUEST_BYTES
 MAX_TOOLS = 32
 MAX_CAPTURES = 128
 CAPTURE_TTL_SECONDS = 3600
-CaptureKey = tuple[str, str, str, str, str]
+CaptureKey = tuple[str, str, str, str, str | None, str | None]
 
 
 @dataclass(slots=True)
 class Capture:
     """Observations from a turn whose beginning this plugin actually witnessed."""
 
+    audit_tools: bool
+    continuation_source: tuple[str, str] | None = None  # Requester and source event, never the prompt.
+    nudges: int = 0
     started: float = field(default_factory=time.monotonic)
     tools: list[dict[str, object]] = field(default_factory=list)
     complete: bool = True

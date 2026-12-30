@@ -63,6 +63,7 @@ class AuditSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     agents: list[Name] = Field(default_factory=list, max_length=100)
+    premature_stop_agents: list[Name] = Field(default_factory=list, max_length=100)
     judgment: JudgmentAlias | None = None
     threshold: JudgmentThreshold = 0.8
     checks: tuple[AuditCheck, ...] = Field(default=DEFAULT_CHECKS, min_length=1, max_length=8)

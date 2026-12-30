@@ -11,8 +11,9 @@
 </picture>
 
 A [MindRoom](https://github.com/mindroom-ai/mindroom) hook plugin that audits an agent's reply after delivery and, when a claim isn't backed by any tool lookup, posts a follow-up asking the agent to double-check it.
+It can also catch premature stops **before** an opted-in standalone agent finishes its reply.
 
-- **Opt-in per agent:** only agents listed in `agents:` are audited; teams and non-human turns are skipped.
+- **Opt-in per agent:** only agents listed in `agents:` are audited after delivery; teams and non-human turns are skipped.
 - **Checks real tool activity:** inspects recorded tool calls and shared file names rather than taking the agent's prose at face value.
 - **One targeted follow-up:** tags the agent once in the same thread, quotes the start of the audited reply, and skips audit-triggered turns to prevent loops.
 - **Configurable checks and backends:** ships with a `research` check, supports custom checks, and can use OpenAI Decisions, **System One JEV** (`typesafe`), or a MindRoom `llm` backend.
@@ -43,21 +44,36 @@ plugins:
       judgment: audit
 ```
 
-No agent tools are needed; this plugin is hooks-only. `agents` defaults to `[]`, so nothing is audited until you add agent names.
+No agent tools are needed; this plugin is hooks-only.
+Both agent lists default to `[]`, and neither enables the other.
 
 Update later with `mindroom plugins update response-audit-plugin`.
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+Requires MindRoom `v2026.12.644` or later (plugin API `1.73`).
 
 ## Settings
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `agents` | `[]` | Agent names to audit (up to 100). Teams are excluded. |
+| `agents` | `[]` | Agents to audit after delivery (up to 100); no teams. |
+| `premature_stop_agents` | `[]` | Standalone agents to check before they finish a reply (up to 100). |
 | `judgment` | `judgments.default` | Optional alias under top-level [`judgments:`](https://docs.mindroom.chat/configuration/threads/#judgment-backends). `"disabled"` is rejected. An unknown alias or missing default skips the audit; there is no implicit OpenAI fallback. |
 | `threshold` | `0.8` | Minimum probability for `openai_decisions` and `typesafe`; ignored by `llm`. |
 | `checks` | `[research]` | 1 to 8 checks (`id`, `instructions`, optional `when_true` / `when_false`, `feedback`). Setting `checks` replaces the default `research` check. |
 
 See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend options, upgrade notes, and benchmarks.
+
+## Catch premature stops
+
+Set `premature_stop_agents: [bookkeeper]` under the plugin's `settings` to enable it for an agent named `bookkeeper`.
+Leave `agents` unset if you do not want research or custom checks after delivery.
+
+For example, after “Check the sample ledger and fix the incorrect total,” a follow-up of “Is it ready?” does not withdraw the assignment.
+If the agent proposes ending the reply with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
+An explicit status-only request, a hold, or a genuine blocker is not a reason to continue.
+
+This sends a small window of recent text and the proposed answer to your configured judgment provider, and can add latency and model cost.
+With streaming, some prose may already be visible before the check runs.
+See [In-turn evidence and limits](docs/configuration.md#in-turn-evidence-and-limits) before enabling it.
 
 <details>
 <summary><b>How it works</b></summary>
@@ -76,7 +92,7 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
 - **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` import internal MindRoom helpers outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`), so `mindroom plugins check` warns about them; re-run it after upgrades.
+- **Internal MindRoom imports:** The plugin uses judgment, Matrix prompt-tag, and runtime helpers outside `mindroom.plugin_api`, so `mindroom plugins check` warns about them; re-run it after upgrades.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 
@@ -88,5 +104,6 @@ See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full de
 |------|-------|---------|---------|
 | `begin-response-audit` | `message:enrich` | `1000 ms` | Start observing an eligible turn without changing its prompt |
 | `record-audit-tool` | `tool:after_call` | `300 ms` | Capture completed tool calls, arguments, results, and statuses |
+| `catch-premature-stop` | `turn:after_answer` | `6000 ms` | Request another step in an eligible reply when the fixed check flags a premature stop |
 | `audit-response` | `message:after_response` | `30000 ms` | Evaluate configured checks on the delivered reply and post one follow-up if flagged |
 | `discard-response-audit` | `message:cancelled` | `1000 ms` | Discard captured evidence for cancelled or failed replies |
