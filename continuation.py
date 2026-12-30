@@ -114,50 +114,30 @@ async def _paired_history(
     thread: str | None,
 ) -> list[JudgmentMessage]:
     history: list[JudgmentMessage] = []
-    current = human[-1]
-    scope = (entity, current.room_id, thread)
-    before = current.created_ts
-    collecting = True
+    scope = (entity, human[-1].room_id, thread)
     replies = store.replies
-    for source in reversed(human[:-1]):
-        # Projection order is by creation: an omitted source or its reply can still interleave the suffix.
-        if source.revision_ts >= before:
+    for source, following in zip(human, human[1:], strict=False):
+        if source.revision_event_id != source.logical_event_id or not (request_text := _text(source)):
             return []
-        if not collecting and not any(row.revision_ts >= before for row in reply_rows.values()):
-            continue  # No omitted visible reply can overlap; still check older requester edits.
         ids = (source.logical_event_id,)
         reply = await replies.for_sources(ids)
-        row = None
-        if reply is not None and (reply.entity_name, reply.room_id, reply.thread_id) == scope:
-            row = reply_rows.get(reply.event_id or "")
-            if row is not None and row.revision_ts >= before:
-                return []
-        if not collecting:
-            continue
         if (
-            reply is not None
-            and row is not None
-            and source.revision_event_id == source.logical_event_id
-            and source.revision_ts <= row.created_ts <= row.revision_ts
-            and (request_text := _text(source))
-            and reply.state is rl.ReplyState.COMPLETED
-            and reply.confirmed
-            and not reply.placeholder_only
-            and (span := await replies.span(reply.last_span_id)) is not None
-            and span.outcome is rl.SpanOutcome.COMPLETED
-            and span.kind is not rl.SpanKind.REGENERATION
-            and span.sources.pending_event_ids == span.sources.logical_source_event_ids == ids
-            and (reply_text := _text(row, reply_for=current.sender))
+            reply is None
+            or (reply.entity_name, reply.room_id, reply.thread_id) != scope
+            or reply.state is not rl.ReplyState.COMPLETED
+            or not reply.confirmed
+            or reply.placeholder_only
+            or (row := reply_rows.pop(reply.event_id or "", None)) is None
+            or not source.revision_ts <= row.created_ts <= row.revision_ts < following.created_ts
+            or not (reply_text := _text(row, reply_for=source.sender))
+            or (span := await replies.span(reply.last_span_id)) is None
+            or span.outcome is not rl.SpanOutcome.COMPLETED
+            or span.kind is rl.SpanKind.REGENERATION
+            or not span.sources.pending_event_ids == span.sources.logical_source_event_ids == ids
         ):
-            history.extend((JudgmentMessage("assistant", reply_text), JudgmentMessage("user", request_text)))
-            del reply_rows[row.logical_event_id]
-            before = source.created_ts
-            collecting = len(history) < 2 * _HISTORY_PAIRS
-        elif not history:
             return []
-        else:
-            collecting = False  # Never reach past an unpaired or opaque request for older authority.
-    return history[::-1]
+        history.extend((JudgmentMessage("user", request_text), JudgmentMessage("assistant", reply_text)))
+    return [] if reply_rows else history  # Unpaired agent output could already have resolved the work.
 
 
 async def continuation_request(
@@ -167,10 +147,9 @@ async def continuation_request(
     agent: str,
     answer: str,
     store: PrincipalStore | None,
-    *,
-    entity: str,
+    active_reply: rl.Reply,
 ) -> JudgmentRequest | None:
-    """Take an ordered clean suffix through the witnessed, unedited human source."""
+    """Use complete paired history or the witnessed, unedited current turn alone."""
     thread = target.resolved_thread_id
     if page.refresh_pending or any(
         row.room_id != target.room_id
@@ -188,9 +167,21 @@ async def continuation_request(
     if not (text := _text(current)):
         return None
     history = []
-    if store is not None and not (page.hydration_truncated or page.room_recovery_truncated):
-        reply_rows = {row.logical_event_id: row for row in page.messages if row.sender == agent}
-        history = await _paired_history(human, reply_rows, store, entity=entity, thread=thread)
+    if (
+        store is not None
+        and 1 < len(human) <= _HISTORY_PAIRS + 1
+        and not (page.next_cursor or page.hydration_truncated or page.room_recovery_truncated)
+    ):
+        reply_rows = {
+            row.logical_event_id: row
+            for row in page.messages
+            if row.sender == agent
+            and row.event_type == "m.room.message"
+            and row.revision_ts >= human[0].created_ts
+            and row.logical_event_id != active_reply.event_id  # The proposed answer represents this live reply.
+            and not (row.content.get("msgtype") == "m.notice" and matrix.THREAD_SUMMARY_CONTENT_KEY in row.content)
+        }
+        history = await _paired_history(human, reply_rows, store, entity=active_reply.entity_name, thread=thread)
     return build_judgment_request(
         QUESTION,
         (*history, JudgmentMessage("user", text), JudgmentMessage("assistant", answer)),

@@ -163,9 +163,7 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
         page = await runtime.conversation_reader.read(
             room_id=ctx.room_id, thread_id=runtime.resolved_thread_id, limit=PAGE_LIMIT
         )
-        return await continuation_request(
-            page, target, requester, agent, answer, runtime.membership, entity=ctx.agent_name
-        )
+        return await continuation_request(page, target, requester, agent, answer, runtime.membership, handle.reply)
 
     try:
         async with asyncio.timeout(5) as deadline:

@@ -152,15 +152,15 @@ The in-memory source capture shares the existing 128-turn limit and one-hour TTL
 MindRoom offers `turn:after_answer` for normal answers when another model request is allowed; its budget, approval and waiting-input rules still apply.
 
 The plugin reads a page of at most 50 visible events from the current conversation's local projection, without pagination, hydration, network history reads, or fork-parent traversal.
-It uses the witnessed current requester message and the proposed answer, plus at most the three newest complete requester–reply pairs, in chronological order.
-Starting with the most recent earlier requester message, the plugin looks up its reply in this agent's local reply store and requires a completed, acknowledged reply with visible prose and a last span that owns just that original source.
-Edited requester messages and regenerated replies cannot provide a historical pair.
-Other same-agent events, including thread summaries with no owned reply, are not evidence and do not break a pair.
+History is included only when there are at most three earlier requester messages and every one has a complete pair, in chronological order.
+The plugin looks up each earlier requester message in this agent's local reply store and requires a completed, acknowledged reply with visible prose and a last span that owns just that original source.
+An opaque or edited requester message or a missing, incomplete, regenerated, or overlapping reply rules out historical evidence.
+So does an unaccounted message from the same agent since the first earlier request, since it could already have resolved the work.
+Thread-summary notices and non-message events do not count, and the proposed answer represents the active reply in place of its pending stream.
 A requester stamp on the agent's reply is accepted only after the local link is verified and only when it matches the requester.
 Other participants' dialogue, known automation, media, quoted replies, and tool traces are not sent.
-An unpaired or opaque requester message, a cancelled or incomplete relevant reply, or a reported history gap prevents carrying older instructions across it.
-Truncation drops only older pairs, so a later paired hold stays with any earlier assignment retained in the window.
-If an earlier requester revision or its reply overlaps the retained history, the plugin uses only the current request rather than reordering or dropping a potentially intervening constraint.
+A page cursor or known history gap rules out historical evidence, even if the visible pairs are otherwise complete.
+When history does not qualify, only the witnessed current requester message and the proposed answer are used.
 A missing or changed current source, a newer requester message or revision, or pending revision repair skips the check.
 A cold or short local projection can miss an older assignment, but a tool-heavy model replay does not shrink this local window.
 The plugin rechecks the same local window before acting on a positive judgment, but cannot see events the host has not yet learned about.

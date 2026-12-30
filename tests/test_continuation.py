@@ -10,7 +10,8 @@ from conftest import hooks
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY
+from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY, SOURCE_KIND_KEY
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import (
     ConversationCursor,
@@ -24,10 +25,11 @@ from mindroom.hooks.execution import emit_after_answer, emit_collect
 from mindroom.hooks.registry import HookRegistry
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
+from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, silent_wake_extra_content
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix_content_keys import (
     INLINE_MEDIA_CONTENT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -109,7 +111,7 @@ def flow(turn):
         yield start, answer, read, calls, factory, runtime
 
 
-async def judge(start, answer, *, witness=True, sources=CURRENT_SOURCES):
+async def judge(start, answer, *, witness=True, sources=CURRENT_SOURCES, reply_event_id=None):
     registry = HookRegistry.from_plugins(
         [
             SimpleNamespace(
@@ -124,8 +126,15 @@ async def judge(start, answer, *, witness=True, sources=CURRENT_SOURCES):
     start._hook_registry_state.registry = registry
     if witness:
         await emit_collect(registry, start.event_name, start)
-    # Bind the host's task-local slot; only the active span's declared sources are needed here.
-    handle = None if sources is None else SimpleNamespace(span=SimpleNamespace(sources=sources))
+    # Bind the host's task-local slot with the declared sources and current reply identity.
+    handle = (
+        None
+        if sources is None
+        else SimpleNamespace(
+            span=SimpleNamespace(sources=sources),
+            reply=SimpleNamespace(event_id=reply_event_id, entity_name=start.target_entity_name),
+        )
+    )
     token = reply_scope._current_slot.set(reply_scope.SpanSlot(handle))
     try:
         return await emit_after_answer(registry, answer)
@@ -249,22 +258,15 @@ async def test_nudge_cap_survives_model_switch_in_same_turn(flow):
     read.assert_not_awaited()
 
 
-async def test_history_keeps_three_newest_complete_pairs_including_a_hold(native):
-    await native.admit(THREAD, 1, TASK, thread=None)
-    await native.stream(THREAD, "$progress", 2, "I started checking.")
-    newest = [
-        ("Please fix the sample total.", "I located the sample."),
-        ("Wait until I confirm.", "I'll wait."),
-        ("Where does that leave us?", "Still waiting on confirmation."),
-    ]
-    for i, (request, reply) in enumerate(newest):
+async def test_four_prior_pairs_cannot_drop_a_thread_wide_hold(native):
+    await native.admit(
+        THREAD, 1, "Do not change anything in this thread until I explicitly lift this hold.", thread=None
+    )
+    await native.stream(THREAD, "$held", 2, "I will wait for you to lift the hold.")
+    for i, request in enumerate((TASK, "Which value is wrong?", "What have you checked?")):
         await native.admit(f"$request{i}", 4 + 2 * i, request)
-        await native.stream(f"$request{i}", f"$reply{i}", 4 + 2 * i, reply)
-    assert await native.evidence() == [
-        *(message for user, bot in newest for message in [("user", user), ("assistant", bot)]),
-        ("user", STATUS),
-        ("assistant", ANSWER),
-    ]
+        await native.stream(f"$request{i}", f"$reply{i}", 4 + 2 * i, "I checked the total.")
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 
 @pytest.mark.parametrize("ending", ["newer_hold", "reload", "abstain", "error"])
@@ -299,30 +301,35 @@ async def native(tmp_path, flow):
     generation = "test-generation"
     await principal.replies.write_generation(generation)
 
-    def ingress(event_id, ts, content, sender):
+    def ingress(event_id, ts, content, sender, event_type="m.room.message"):
         views = ingestion_timeline_views(
             room_id=ROOM,
             source={
-                "type": "m.room.message",
+                "type": event_type,
                 "event_id": event_id,
                 "sender": sender,
                 "origin_server_ts": ts,
                 "content": content,
             },
             provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda user_id: user_id == BOT,
         )
-        assert views is not None and views[1] is not None
+        assert views is not None
         return views
 
-    async def admit(event_id, ts, text, *, sender=HUMAN, thread=THREAD, wire=None, **kwargs):
+    async def admit(
+        event_id, ts, text, *, sender=HUMAN, thread=THREAD, wire=None, event_type="m.room.message", **kwargs
+    ):
         content = (
             wire
             if wire is not None
             else build_message_content(text, thread_event_id=thread, latest_thread_event_id=THREAD, **kwargs)
         )
-        await principal.admit(*ingress(event_id, ts, content, sender))
+        await principal.admit(*ingress(event_id, ts, content, sender, event_type))
 
-    async def stream(source, event_id, ts, text, *, requester=HUMAN, stop=False, edit_source=None, final_ts=None):
+    async def stream(
+        source, event_id, ts, text, *, requester=HUMAN, stop=False, edit_source=None, final_ts=None, pending=False
+    ):
         revision = edit_source or source
         sources = ResponseSources((revision,), (source,))
         claimed = await principal.replies.claim(
@@ -363,6 +370,7 @@ async def native(tmp_path, flow):
             assert enqueued is not None
             assert await principal.claim_matrix_delivery(delivery_id=span.delivery_id, stage=stage)
             _, projection = ingress(matrix_id, time, content, BOT)
+            assert projection is not None
             await principal.acknowledge_matrix_delivery(
                 delivery_id=span.delivery_id,
                 stage=stage,
@@ -385,6 +393,8 @@ async def native(tmp_path, flow):
                     now_ns=ts,
                 ),
             )
+        if pending:
+            return
         if stop:
             assert await principal.replies.record_stop(
                 event_id, room_id=ROOM, receipt_order=100, may_wait=False, now_ns=ts + 1
@@ -402,10 +412,13 @@ async def native(tmp_path, flow):
         reply = await principal.replies.for_event(event_id)
         assert reply is not None and reply.state is state and reply.confirmed
 
-    async def evidence():
+    async def evidence(*, pending=False):
         await admit("$request", 10, STATUS)
+        reply_event_id = "$current-reply" if pending else None
+        if reply_event_id:
+            await stream("$request", reply_event_id, 11, ANSWER, pending=True)
         with tool_runtime_context(replace(runtime, conversation_reader=reader, membership=principal)):
-            await judge(start, answer)
+            await judge(start, answer, reply_event_id=reply_event_id)
         return dialogue(calls)
 
     try:
@@ -418,11 +431,18 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
     await native.admit("$elsewhere", 1, "Out-of-thread task.", thread=None)
     await native.admit(THREAD, 2, TASK, thread=None)
     await native.admit(
-        "$schedule", 3, "Unrelated schedule.", sender=BOT, extra_content={SILENT_SCHEDULE_RUN_CONTENT_KEY: {}}
+        "$schedule",
+        3,
+        "Unrelated schedule.",
+        sender=BOT,
+        event_type=SILENT_SCHEDULE_EVENT_TYPE,
+        extra_content={
+            SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
+            **silent_wake_extra_content("test", "Test", THREAD),
+        },
     )
     await native.stream(THREAD, "$bot", 4, "Checking the total.\n\n🔧 `read` [1]")
     await native.admit("$other-person", 6, "Another person's request.", sender=OTHER)
-    await native.stream("$other-person", "$other-reply", 7, "Another person's data.", requester=OTHER)
     [visible] = [
         row
         for row in (await native.read(room_id=ROOM, thread_id=THREAD, limit=50)).messages
@@ -431,12 +451,33 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
     assert visible.content[ACTING_REQUESTER_KEY] == HUMAN and "m.relates_to" not in visible.content
     messages = native.answer.messages
     native.answer.messages = messages[:1] + messages[1:2] * 180 + messages[-1:]
-    assert await native.evidence() == [
+    assert await native.evidence(pending=True) == [
         ("user", TASK),
         ("assistant", "Checking the total."),
         ("user", STATUS),
         ("assistant", ANSWER),
     ]
+
+
+@pytest.mark.parametrize("metadata", [{}, {SILENT_SCHEDULE_RUN_CONTENT_KEY: {"version": 1}}, {"msgtype": "m.notice"}])
+async def test_background_completion_disables_historical_authority(native, metadata):
+    await native.admit(THREAD, 1, TASK, thread=None)
+    await native.stream(THREAD, "$bot", 2, "I started checking.")
+    await native.admit(
+        "$job-result", 6, "The background job fixed the incorrect total.", sender=BOT, extra_content=metadata
+    )
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
+
+
+async def test_native_page_cursor_blocks_history_with_a_hidden_hold(native):
+    await native.admit(THREAD, 1, "Hold all changes in this thread.", thread=None)
+    await native.admit("$task", 3, TASK)
+    await native.stream("$task", "$bot", 4, "I started checking.")
+    for i in range(47):
+        await native.admit(f"$unrelated{i}", 6, "Unrelated observation.", sender=OTHER)
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
+    visible = await native.read(room_id=ROOM, thread_id=THREAD, limit=50)
+    assert visible.next_cursor == ConversationCursor(3, "$task")
 
 
 @pytest.mark.parametrize("relationless", [True, False])
@@ -505,18 +546,13 @@ async def test_paired_hold_stays_in_evidence_with_earlier_assignment(native):
     ]
 
 
-async def test_unpaired_hold_cuts_older_authority_but_allows_later_complete_pairs(native):
+async def test_unpaired_hold_disables_history_even_with_later_complete_pairs(native):
     await native.admit(THREAD, 1, TASK, thread=None)
     await native.stream(THREAD, "$old", 2, "I started checking.")
     await native.admit("$hold", 4, "Pause; do not change the total.")
     await native.admit("$status", 6, "Is the report available?")
     await native.stream("$status", "$not-yet", 7, "Not yet.")
-    assert await native.evidence() == [
-        ("user", "Is the report available?"),
-        ("assistant", "Not yet."),
-        ("user", STATUS),
-        ("assistant", ANSWER),
-    ]
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 
 async def test_follow_up_does_not_reorder_a_later_blocker_to_before_an_earlier_go_ahead(native):
@@ -524,20 +560,6 @@ async def test_follow_up_does_not_reorder_a_later_blocker_to_before_an_earlier_g
     await native.admit("$go", 4, "Go ahead with the change.")
     await native.stream(THREAD, "$old", 2, "I need separate approval before making that change.", final_ts=5)
     await native.stream("$go", "$next", 6, "I have not applied it yet.")
-    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
-
-
-@pytest.mark.parametrize("late_constraint", ["requester_edit", "agent_reply"])
-async def test_truncation_cannot_drop_a_constraint_that_interleaves_the_retained_pairs(native, late_constraint):
-    await native.admit(THREAD, 1, TASK, thread=None)
-    await native.stream(
-        THREAD, "$old", 2, "I need separate approval.", final_ts=7 if late_constraint == "agent_reply" else 3
-    )
-    for i in range(3):
-        await native.admit(f"$request{i}", 4 + 2 * i, "Go ahead with the change.")
-        await native.stream(f"$request{i}", f"$reply{i}", 4 + 2 * i, "I have not applied it yet.")
-    if late_constraint == "requester_edit":
-        await native.admit("$edit", 7, "", wire=build_matrix_edit_content(THREAD, build_message_content("Hold.")))
     assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 
