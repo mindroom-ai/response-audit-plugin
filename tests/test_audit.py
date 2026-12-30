@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import subprocess
 import sys
+import sysconfig
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -540,19 +542,19 @@ async def test_real_typesafe_adapter_uses_audit_questions_and_probability(turn, 
 
 
 def test_plugin_loads_through_mindroom_contract():
-    """Manifest and relative modules load through the actual runtime checker."""
-    from mindroom.plugin_check import check_plugin
-
-    result = check_plugin(ROOT)
-    assert result.name == "response-audit"
+    """Manifest and relative modules load through the public MindRoom CLI."""
+    cli = Path(sysconfig.get_path("scripts")) / "mindroom"
+    result = json.loads(subprocess.check_output([cli, "plugins", "check", "--json", str(ROOT)], timeout=60))
+    assert result["status"] == "compatible"
+    assert result["name"] == "response-audit"
     assert json.loads((ROOT / "mindroom.plugin.json").read_text())["mindroom_plugin_api"] == "1.73"
-    assert result.hook_names == (
+    assert result["hooks"] == [
         "audit-response",
         "begin-response-audit",
         "catch-premature-stop",
         "discard-response-audit",
         "record-audit-tool",
-    )
+    ]
 
 
 @pytest.mark.asyncio
