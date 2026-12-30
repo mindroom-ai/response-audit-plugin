@@ -7,7 +7,8 @@ from pathlib import Path
 
 from mindroom.attachments.storage import resolve_attachments
 from mindroom.config.judgment_resolution import resolve_judgment
-from mindroom.hooks import (
+from mindroom.judgment.evaluator import create_judgment_evaluator
+from mindroom.plugin_api import (
     AfterResponseContext,
     CancelledResponseContext,
     MessageEnrichContext,
@@ -15,7 +16,6 @@ from mindroom.hooks import (
     ToolAfterCallContext,
     hook,
 )
-from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.tool_system.events import is_visible_tool_marker_line
 
 from .audit import AuditSettings, evidence_text, request_for

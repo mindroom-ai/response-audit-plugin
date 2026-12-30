@@ -550,6 +550,16 @@ def test_plugin_loads_through_mindroom_contract():
     )
 
 
+def test_runtime_uses_public_hook_api():
+    """Keep hook imports on the stable side of MindRoom's plugin checker."""
+    from mindroom.plugin_check import imports_outside_plugin_api
+
+    internal_hooks = [
+        finding.name for finding in imports_outside_plugin_api(ROOT) if finding.name.startswith("mindroom.hooks.")
+    ]
+    assert internal_hooks == []
+
+
 @pytest.mark.asyncio
 async def test_tool_evidence_is_snapshotted_before_caller_mutation(turn):
     start, end, calls, _ = turn

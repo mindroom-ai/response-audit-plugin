@@ -76,7 +76,8 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 2. `record-audit-tool` records each completed tool call's name, arguments, result, and status (`succeeded`, `failed`, or `blocked`).
 3. If the reply is cancelled or fails, `discard-response-audit` drops the capture.
 4. After a non-empty AI reply is delivered, `audit-response` serializes the request, reply, recorded tool calls, and non-audio room-scoped shared file names, resolves the backend, claims `(agent, room, response_event_id)` in a local SQLite ledger (`audit-attempts.sqlite3`) so each reply is audited at most once across replays and restarts, and runs each check sequentially.
-5. When all configured checks finish within the 30-second hook deadline and at least one flags a violation, the plugin posts one combined follow-up in the same thread mentioning `@<agent>`, quoting up to 80 characters of the audited reply, and attaching `com.mindroom.response_audit` metadata (`response_event_id`, `checks`). If later checks exhaust the hook deadline, no follow-up is posted.
+5. When the checks finish within the 30-second hook deadline and at least one flags a violation, the plugin posts one combined follow-up in the same thread mentioning `@<agent>`, quoting up to 80 characters of the audited reply, and attaching `com.mindroom.response_audit` metadata (`response_event_id`, `checks`).
+   If later checks exhaust the hook deadline, no follow-up is posted.
 
 </details>
 
@@ -85,8 +86,10 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
-- **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` use modules outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`) that may change between MindRoom releases.
+- **Bounded, fail-quiet, best-effort:** Audits are skipped on missing or evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, or restarts or reloads that lose the capture.
+  An individual check that times out or fails contributes no finding, but successful checks can still trigger a follow-up if the hook deadline has not expired.
+  Follow-ups are not retried on send failure.
+- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` use modules outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.judgment.*`, `mindroom.tool_system.events`) that may change between MindRoom releases.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 
