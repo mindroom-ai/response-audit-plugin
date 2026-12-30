@@ -68,10 +68,11 @@ Set `premature_stop_agents: [bookkeeper]` under the plugin's `settings` to enabl
 Leave `agents` unset if you do not want research or custom checks after delivery.
 
 For example, if an agent answers “Check the sample ledger and fix the incorrect total” with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
-A later “Is it ready?” does not withdraw that assignment and can also trigger the check if the earlier request is still visible.
+A later “Is it ready?” does not withdraw that assignment and can also trigger the check if the earlier request is in the bounded local window for the same conversation.
 An explicit status-only request, a hold, or a genuine blocker is not a reason to continue.
 
-This sends a small window of recent text and the proposed answer to your configured judgment provider, and can add latency and model cost.
+The check does not fetch history or inspect model replay, but it sends recent visible requester and agent prose and the proposed answer to your configured judgment provider.
+This can add latency and model cost.
 With streaming, some prose may already be visible before the check runs.
 See [In-turn evidence and limits](docs/configuration.md#in-turn-evidence-and-limits) before enabling it.
 
@@ -92,7 +93,8 @@ See [In-turn evidence and limits](docs/configuration.md#in-turn-evidence-and-lim
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
 - **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** The plugin uses judgment, Matrix prompt-tag, and runtime helpers outside `mindroom.plugin_api`, so `mindroom plugins check` warns about them; re-run it after upgrades.
+- **Internal MindRoom imports:** The plugin uses judgment and Matrix projection helpers outside `mindroom.plugin_api`, so `mindroom plugins check` warns about them.
+  Re-run it after upgrades.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 

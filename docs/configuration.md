@@ -100,6 +100,10 @@ The after-response hook has a 30-second total timeout; each backend call also ha
 
 ## Upgrading
 
+The continuation check now uses MindRoom's local conversation projection instead of replayed model prompts.
+No new backend, permission, or data migration is required on `v2026.12.644` or later.
+`premature_stop_agents` still defaults to `[]` and can send earlier dialogue even when `agents` is unset.
+
 Move the fields from an old inline `judgment` object to a named entry under top-level `judgments:`, except for `threshold`, which now goes next to `judgment` in the plugin's `settings`.
 Set `settings.judgment` to the new alias. If you relied on the old implicit OpenAI Decisions backend, define and select the backend shown in the [quick start](../README.md#quick-start), or define it as `judgments.default` and omit `settings.judgment`.
 
@@ -143,27 +147,28 @@ The ledger is retained until its state directory is removed; it stores no messag
 ## In-turn Evidence and Limits
 
 `premature_stop_agents` is independent of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
-It runs only for a witnessed, direct interactive Matrix reply to a human from an opted-in standalone agent.
-Teams, delegated replies, schedules and other automation, silent or restricted turns, and turns without a captured source are skipped.
-Current-message media and attachment annotations disqualify a turn, but earlier attachments elsewhere in the thread do not disqualify a text-only turn.
-MindRoom calls `turn:after_answer` only for a normal text answer with another request still allowed, and keeps its normal handling of budgets, new input, and goal mode.
+It runs only for a witnessed direct human Matrix turn from an opted-in standalone agent.
+Teams, delegated replies, automation, silent or restricted turns, and turns without a live source capture are skipped.
+The in-memory source capture shares the existing 128-turn limit and one-hour TTL; it holds IDs, not dialogue, and is lost on restart.
+MindRoom calls `turn:after_answer` only for a normal answer with another request still allowed and retains its own budget, approval and waiting-input rules.
 
-The judge gets up to seven recent dialogue entries from the turn's available history, plus the proposed answer once.
-Only attributed requester text and the agent's prose count toward that window; tool calls and results, system prompts, runtime context, compaction summaries, and media are not sent.
-Interrupted replay entries containing retained tool context, visible in-thread scheduled prompts, and this plugin's automated audit corrections are also omitted.
-The plugin strips Matrix tag attributes, host-added timestamps and Steer instructions, and persisted enrichments from the evidence.
-The current requester message must be visible and attributable, but the assignment can be in that message or in earlier dialogue if the requester is following up.
-The plugin does not retrieve older history or clip text to fit.
-If the evidence is missing, redacted, or too large for the native 16 KB request, the check is skipped.
-Conversation prose can still contain sensitive information, and redaction is not a general privacy filter, so only opt in where transfer to the configured judgment provider is appropriate.
-The in-turn check does not retain tool payloads, write a ledger entry, or post a separate message.
+The plugin reads a page of at most 50 visible events from the current conversation's local projection, without pagination, hydration, network history reads, or fork-parent traversal.
+It uses the current physical requester's text and up to six older dialogue entries through that source, then adds the proposed answer once.
+Earlier entries can include the agent's clean completed replies linked to that requester's messages, but not other participants, automated traffic, media, rich-reply fallbacks, or tool traces.
+The older assignment can still be visible after a tool-heavy reply because model replay does not set this window.
+A missing or changed source, a newer requester message or revision, or pending revision repair skips the check.
+An opaque requester message or a reported history gap prevents using evidence before it, and a cold or short local projection can miss an earlier assignment.
+The plugin rechecks the same local window before acting on a positive judgment, but cannot see events the host has not yet learned about.
+The plugin never clips evidence to fit the native 16 KB request; detected secrets or oversized evidence skip the check.
+Prose can still contain sensitive information, so only opt in where transfer to the configured judgment provider is appropriate.
+The in-turn check does not retain dialogue or tool payloads, write a ledger entry, or post a separate message.
 
 The judge should ask the agent to continue only when it can identify unfinished assigned work and a concrete step that is safe and already authorized.
 An explicit status-only or analysis-only request, hold, stop, changed scope, completion, a pending job or required wait, or a real input, consent, permission, safety, or budget blocker means no nudge.
 When evidence is uncertain, a backend abstains or fails, or the turn is no longer active, the reply proceeds normally.
 This is a best-effort text check, not proof of the agent's progress or permissions, and the fixed nudge grants no authority.
 
-Each check may add a judgment call with a five-second inference deadline inside a six-second hook timeout.
+Each check may add a judgment call, with a five-second evidence and inference deadline inside a six-second hook timeout.
 A positive judgment may lead to more model calls within the turn's existing limits, with at most two nudges per turn.
 With streaming, prose may already have appeared before a nudge; continuation stays in the same reply and does not retract earlier text.
 

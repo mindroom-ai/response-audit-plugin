@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mindroom.judgment.state import MAX_REQUEST_BYTES
+from mindroom.plugin_api import MessageTarget
 
 MAX_TOOLS = 32
 MAX_CAPTURES = 128
@@ -23,8 +24,7 @@ class Capture:
     """Observations from a turn whose beginning this plugin actually witnessed."""
 
     audit_tools: bool
-    continuation_source: tuple[str, str] | None = None  # Requester and source event, never the prompt.
-    nudges: int = 0
+    continuation_source: tuple[str, MessageTarget] | None = None  # Requester and target IDs, never the prompt.
     started: float = field(default_factory=time.monotonic)
     tools: list[dict[str, object]] = field(default_factory=list)
     complete: bool = True
