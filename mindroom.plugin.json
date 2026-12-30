@@ -1,5 +1,5 @@
 {
   "name": "response-audit",
-  "mindroom_plugin_api": "1.43",
+  "mindroom_plugin_api": "1.73",
   "hooks_module": "hooks.py"
 }

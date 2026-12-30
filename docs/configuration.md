@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+Requires MindRoom `v2026.12.644` or later (plugin API `1.73`).
 
 ## Default Check
 
@@ -139,6 +139,27 @@ It claims an audit before inference, ensuring **at most one attempt per response
 Delivery is best effort: a crash, timeout, or send failure can lose a correction, and the plugin does not retry it.
 The ledger is retained until its state directory is removed; it stores no message bodies or tool results.
 
+## Premature-stop evidence and limits
+
+`premature_stop_agents` defaults to empty and does not enable post-delivery auditing.
+The check uses the same judgment backend, threshold, credential redaction and size limit as the audit, with a five-second hook deadline.
+The hook uses MindRoom’s counter to request at most two continuations per model run.
+A model switch can start a fresh run with a fresh counter.
+A bare “Is it ready?” can still refer to an unfinished assignment with a safe, authorized next step available now.
+Describing that step instead of doing it can trigger a nudge.
+It should stay quiet on a status-only or analysis-only request, a hold or stop, waiting, completed work, permission, consent, safety or budget blockers, or uncertainty.
+The nudge is advisory: the agent must recheck the latest instructions, actual state, permissions and limits before taking the next step.
+It can cause an extra model request, and some proposed text may already have streamed.
+MindRoom may still allow a model call after the tool budget is exhausted.
+
+The provider receives the proposed answer and up to three recent requester-tagged model-visible text bodies, with enrichment removed from the user bodies.
+The window stops at unclear input and never includes earlier assistant prose or tool results as separate messages.
+A native goal owns its own continuation when its instructions are visible to the hook.
+This is not verified Matrix provenance: tagged text may include synthetic, relayed or agent-authored content.
+Compaction can hide relevant context, and history presented under a different sender can hide earlier assigned work.
+Unseen instructions, tool activity and real-world state can change whether further work is appropriate.
+Redaction is not a general privacy filter, so opt in only where this provider transfer is appropriate.
+
 ## Evaluation
 
 The default check was chosen on 38 labeled single-message exchanges: unresearched recommendations and corporate claims, replies backed by searches, page reads, or shared files, and replies with no factual claims.
@@ -166,5 +187,5 @@ uv run --project ../mindroom pre-commit run --all-files
 ```
 
 On NixOS, run these inside the MindRoom `shell.nix` environment.
-CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.11.771`.
+CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.12.644`.
 Tests exercise real hook contexts and mock the provider/network boundary; they do not establish live judgment accuracy or a calibrated threshold.

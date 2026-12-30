@@ -43,16 +43,18 @@ plugins:
       judgment: audit
 ```
 
-No agent tools are needed; this plugin is hooks-only. `agents` defaults to `[]`, so nothing is audited until you add agent names.
+No agent tools are needed; this plugin is hooks-only.
+Post-delivery auditing is off until you list names in `agents`.
 
 Update later with `mindroom plugins update response-audit-plugin`.
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+Requires MindRoom `v2026.12.644` or later (plugin API `1.73`).
 
 ## Settings
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `agents` | `[]` | Agent names to audit (up to 100). Teams are excluded. |
+| `premature_stop_agents` | `[]` | Agents to nudge for clearly unfinished assigned work, independently of `agents`. |
 | `judgment` | `judgments.default` | Optional alias under top-level [`judgments:`](https://docs.mindroom.chat/configuration/threads/#judgment-backends). `"disabled"` is rejected. An unknown alias or missing default skips the audit; there is no implicit OpenAI fallback. |
 | `threshold` | `0.8` | Minimum probability for `openai_decisions` and `typesafe`; ignored by `llm`. |
 | `checks` | `[research]` | 1 to 8 checks (`id`, `instructions`, optional `when_true` / `when_false`, `feedback`). Setting `checks` replaces the default `research` check. |
@@ -76,11 +78,19 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
 - **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` import internal MindRoom helpers outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`), so `mindroom plugins check` warns about them; re-run it after upgrades.
+- **Internal MindRoom imports:** `mindroom plugins check` lists internal helpers used for judgment, attachments, source kinds, enrichment, prompt tags and tool markers.
+  Rerun it after upgrades.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 
 </details>
+
+## Catching premature stops
+
+Set `premature_stop_agents: [research]` in the plugin settings to enable a separate pre-delivery check for ordinary top-level human Matrix replies.
+A positive judgment can ask the agent to reconsider within the same turn, not send a new message or grant permission to act.
+The proposed answer and up to three recent requester-tagged text bodies go to the configured judgment provider.
+See [Premature-stop evidence and limits](docs/configuration.md#premature-stop-evidence-and-limits) before enabling it.
 
 ## Hooks
 
@@ -90,3 +100,4 @@ See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full de
 | `record-audit-tool` | `tool:after_call` | `300 ms` | Capture completed tool calls, arguments, results, and statuses |
 | `audit-response` | `message:after_response` | `30000 ms` | Evaluate configured checks on the delivered reply and post one follow-up if flagged |
 | `discard-response-audit` | `message:cancelled` | `1000 ms` | Discard captured evidence for cancelled or failed replies |
+| `catch-premature-stop` | `turn:after_answer` | `5000 ms` | Suggest continuing the current turn when an assigned step clearly remains |
