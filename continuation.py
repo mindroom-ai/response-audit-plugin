@@ -110,6 +110,7 @@ async def _paired_history(
     reply_rows: dict[str, VisibleMessage],
     store: PrincipalStore,
     *,
+    requester: str,
     entity: str,
     thread: str | None,
 ) -> list[JudgmentMessage]:
@@ -129,7 +130,7 @@ async def _paired_history(
             or reply.placeholder_only
             or (row := reply_rows.pop(reply.event_id or "", None)) is None
             or not source.revision_ts <= row.created_ts <= row.revision_ts < following.created_ts
-            or not (reply_text := _text(row, reply_for=source.sender))
+            or not (reply_text := _text(row, reply_for=requester))
             or (span := await replies.span(reply.last_span_id)) is None
             or span.outcome is not rl.SpanOutcome.COMPLETED
             or span.kind is rl.SpanKind.REGENERATION
@@ -144,6 +145,7 @@ async def continuation_request(
     page: ConversationPage,
     target: MessageTarget,
     requester: str,
+    requester_ids: set[str],
     agent: str,
     answer: str,
     store: PrincipalStore | None,
@@ -157,7 +159,7 @@ async def continuation_request(
         for row in page.messages
     ):
         return None
-    human = [row for row in page.messages if row.sender == requester]
+    human = [row for row in page.messages if row.sender in requester_ids]
     source = target.reply_to_event_id
     if not human or human[-1].logical_event_id != source or human[-1].revision_event_id != source:
         return None
@@ -181,7 +183,9 @@ async def continuation_request(
             and row.logical_event_id != active_reply.event_id  # The proposed answer represents this live reply.
             and not (row.content.get("msgtype") == "m.notice" and matrix.THREAD_SUMMARY_CONTENT_KEY in row.content)
         }
-        history = await _paired_history(human, reply_rows, store, entity=active_reply.entity_name, thread=thread)
+        history = await _paired_history(
+            human, reply_rows, store, requester=requester, entity=active_reply.entity_name, thread=thread
+        )
     return build_judgment_request(
         QUESTION,
         (*history, JudgmentMessage("user", text), JudgmentMessage("assistant", answer)),

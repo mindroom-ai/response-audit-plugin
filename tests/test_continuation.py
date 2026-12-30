@@ -9,6 +9,7 @@ import pytest
 from conftest import hooks
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope
+from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ACTING_REQUESTER_KEY, AGENT_AUTHORED_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -47,6 +48,8 @@ from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
 
 HUMAN = "@human:example.org"
+ALIAS = "@bridge_user:example.org"
+RELAY = "@bridge_bot:example.org"
 BOT = "@research:example.org"
 OTHER = "@other:example.org"
 ROOM = "!room:example.org"
@@ -111,6 +114,13 @@ def flow(turn):
         yield start, answer, read, calls, factory, runtime
 
 
+@pytest.fixture
+def alias_config(flow):
+    config = flow[0].config
+    config.authorization = AuthorizationConfig(aliases={HUMAN: [ALIAS, RELAY]})
+    config.bot_accounts = [RELAY]
+
+
 async def judge(start, answer, *, witness=True, sources=CURRENT_SOURCES, reply_event_id=None):
     registry = HookRegistry.from_plugins(
         [
@@ -157,6 +167,30 @@ async def test_direct_assignment_at_new_thread_root_needs_no_earlier_history(flo
     with tool_runtime_context(replace(runtime, target=target)):
         assert await judge(start, answer) == hooks.GUIDANCE
     assert dialogue(calls) == [("user", TASK + "…"), ("assistant", ANSWER)]
+
+
+@pytest.mark.usefixtures("alias_config")
+@pytest.mark.parametrize("sender", [ALIAS, RELAY])
+async def test_direct_assignment_matches_only_a_permitted_human_alias(flow, sender):
+    start, answer, read, calls, _, _ = flow
+    start.envelope = replace(
+        start.envelope, body=TASK, origin=replace(start.envelope.origin, transport_sender_id=sender)
+    )
+    read.return_value = page(row("$request", 10, TASK, sender=sender))
+    if sender == ALIAS:
+        assert await judge(start, answer) == hooks.GUIDANCE
+        assert dialogue(calls) == [("user", TASK), ("assistant", ANSWER)]
+    else:
+        assert await judge(start, answer) is None
+        assert not calls
+
+
+@pytest.mark.usefixtures("alias_config")
+async def test_newer_hold_from_alias_invalidates_canonical_request(flow):
+    start, answer, read, calls, _, _ = flow
+    read.return_value = page(row("$request", 10, TASK), row("$alias-hold", 11, "Pause.", sender=ALIAS))
+    assert await judge(start, answer) is None
+    assert not calls
 
 
 @pytest.mark.parametrize(
@@ -457,6 +491,15 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
         ("user", STATUS),
         ("assistant", ANSWER),
     ]
+
+
+@pytest.mark.usefixtures("alias_config")
+@pytest.mark.parametrize("stamp", [HUMAN, ALIAS])
+async def test_historical_alias_assignment_requires_canonical_reply_stamp(native, stamp):
+    await native.admit(THREAD, 1, TASK, thread=None, sender=ALIAS)
+    await native.stream(THREAD, "$bot", 2, "I started checking.", requester=stamp)
+    history = [("user", TASK), ("assistant", "I started checking.")] if stamp == HUMAN else []
+    assert await native.evidence() == [*history, ("user", STATUS), ("assistant", ANSWER)]
 
 
 @pytest.mark.parametrize("metadata", [{}, {SILENT_SCHEDULE_RUN_CONTENT_KEY: {"version": 1}}, {"msgtype": "m.notice"}])

@@ -22,6 +22,7 @@ from mindroom.plugin_api import (
     hook,
 )
 from mindroom.reply_scope import current_span
+from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.tool_system.events import is_visible_tool_marker_line, strip_visible_tool_markers
 
 from .audit import AuditSettings, evidence_text, request_for
@@ -163,7 +164,10 @@ async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
         page = await runtime.conversation_reader.read(
             room_id=ctx.room_id, thread_id=runtime.resolved_thread_id, limit=PAGE_LIMIT
         )
-        return await continuation_request(page, target, requester, agent, answer, runtime.membership, handle.reply)
+        senders = equivalent_requester_ids(requester, ctx.config, ctx.runtime_paths)
+        return await continuation_request(
+            page, target, requester, senders, agent, answer, runtime.membership, handle.reply
+        )
 
     try:
         async with asyncio.timeout(5) as deadline:
