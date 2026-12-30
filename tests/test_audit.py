@@ -17,6 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.execution_preparation import render_current_prompt
+from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.hooks import (
     AfterResponseContext,
     CancelledResponseContext,
@@ -34,11 +35,13 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.execution import emit, emit_after_answer, emit_collect
 from mindroom.judgment.answers import JudgmentResult
+from mindroom.llm.events import ReportedCall
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_api import AfterAnswerContext, RequestMessage, RequestToolCall
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_payload_preparation import _steered_follow_up_prompt
 from mindroom.tool_system.context_scope import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.user_turn_time import prefix_user_turn_time
@@ -732,9 +735,10 @@ async def test_continuation_judges_minimized_dialogue_without_posting_or_retaini
 
 
 @pytest.mark.asyncio
-async def test_continuation_judges_first_direct_assignment(continuation):
+@pytest.mark.parametrize("attachment_ids", [(), ("att_earlier_upload",)])
+async def test_continuation_judges_first_direct_assignment(continuation, attachment_ids):
     start, answer, _, calls, _ = continuation
-    start.envelope = replace(start.envelope, body=_TASK)
+    start.envelope = replace(start.envelope, body=_TASK, attachment_ids=attachment_ids)
     answer.messages = (tagged(_TASK, "$request"), answer.messages[-1])
     registry = plugin_registry(start)
     await emit_collect(registry, start.event_name, start)
@@ -744,6 +748,52 @@ async def test_continuation_judges_first_direct_assignment(continuation):
         {"role": "user", "text": _TASK},
         {"role": "assistant", "text": _ANSWER},
     ]
+
+
+@pytest.mark.asyncio
+async def test_continuation_excludes_retained_tool_payloads_from_interrupted_replay(continuation):
+    start, answer, _, calls, _ = continuation
+    call = ReportedCall("call-1", "read", {"item": "example replay argument"}, "example replay result")
+    replay = render_stopped_attempt(
+        partial_text="I started checking the totals.",
+        completed_tools=[format_tool_completed_event(call)],
+        interrupted_tools=(),
+    )
+    assert "example replay argument" in replay and "example replay result" in replay
+    task, status, proposed = answer.messages
+    answer.messages = (task, RequestMessage(role="assistant", text=replay), status, proposed)
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    [judgment] = calls
+    assert judgment["state"]["conversation"] == [
+        {"role": "user", "text": _TASK},
+        {"role": "user", "text": _STATUS},
+        {"role": "assistant", "text": _ANSWER},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_continuation_excludes_persisted_audit_follow_up_attributed_to_requester(continuation):
+    start, answer, end, calls, _ = continuation
+    start.settings["agents"] = ["research"]
+    registry = plugin_registry(start)
+    await emit_collect(registry, start.event_name, replace(start, turn_id="earlier-reply"))
+    await emit(registry, end.event_name, replace(end, turn_id="earlier-reply"))
+    end.message_sender.assert_awaited_once()
+    correction = end.message_sender.await_args.args[1]
+    # A dispatched hook message may be stored as the original requester's tagged prompt, without the hook label.
+    task, status, proposed = answer.messages
+    answer.messages = (task, tagged(correction, "$feedback"), status, proposed)
+    await emit_collect(registry, start.event_name, start)
+    assert await emit_after_answer(registry, answer) == hooks.GUIDANCE
+    assert [call["question"]["id"] for call in calls] == ["research", "premature_stop"]
+    assert calls[-1]["state"]["conversation"] == [
+        {"role": "user", "text": _TASK},
+        {"role": "user", "text": _STATUS},
+        {"role": "assistant", "text": _ANSWER},
+    ]
+    end.message_sender.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -884,7 +934,19 @@ async def test_continuation_omits_unavailable_or_unattributed_prior_requester_te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["missing", "self", "redacted_current", "redacted_prior", "clipped", "media"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "missing",
+        "self",
+        "redacted_current",
+        "redacted_prior",
+        "clipped",
+        "media",
+        "attachment_annotation",
+        "omitted_file",
+    ],
+)
 async def test_continuation_needs_safe_evidence_with_the_current_requester_event(continuation, reason):
     start, answer, _, calls, _ = continuation
     task, status, proposed = answer.messages
@@ -898,6 +960,8 @@ async def test_continuation_needs_safe_evidence_with_the_current_requester_event
         "redacted_prior": status,
         "clipped": tagged(_STATUS + " But wait…", "$request"),
         "media": replace(status, has_media=True),
+        "attachment_annotation": tagged(f'{_STATUS}\n[attachments: att_example (file, "example.pdf")]', "$request"),
+        "omitted_file": replace(status, text=f"{status.text}\n\n[Inline file attachment omitted]"),
     }[reason]
     answer.messages = (task, current, proposed)
     registry = plugin_registry(start)

@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator
 from html import unescape
 
-from mindroom.attachments.storage import mentions_attachments
+from mindroom.attachments.storage import OMITTED_INLINE_FILES_HEADING, mentions_attachments
 from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.judgment.state import (
     MAX_REQUEST_BYTES,
@@ -20,6 +20,8 @@ from mindroom.plugin_api import AfterAnswerContext, RequestMessage
 from mindroom.prompt_message_tags import DELETED_MESSAGE_NOTE, parse_msg_tags
 from mindroom.response_payload_preparation import _steered_follow_up_prompt
 from mindroom.tool_system.events import strip_visible_tool_markers
+
+from .audit import AUDIT_FOLLOW_UP_HEADING
 
 QUESTION = JudgmentQuestion(
     id="premature_stop",
@@ -48,6 +50,8 @@ GUIDANCE = (
 MAX_NUDGES = 2
 
 _HISTORY_MESSAGES = 7  # Leave one of the native request's eight slots for the proposed answer.
+# Interrupted replay renders retained calls as plain assistant text, including whole inputs and outputs.
+_RETAINED_TOOLS_HEADING = "Retained tool context from before interruption"
 # Isolate each complete tag to read attributes the native sender/body parser does not expose.
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[.*?\]\]></msg>", re.DOTALL)
 _TAG_ATTR = re.compile(r"""([a-z_]+)=(["'])(.*?)\2""", re.DOTALL)
@@ -65,7 +69,13 @@ def _prose(text: str) -> str:
 
 
 def _is_dialogue(message: RequestMessage) -> bool:
-    return not (message.is_context or message.tool_calls or message.tool_call_id or message.tool_name)
+    return not (
+        message.is_context
+        or message.tool_calls
+        or message.tool_call_id
+        or message.tool_name
+        or (message.role == "assistant" and _RETAINED_TOOLS_HEADING in message.text)
+    )
 
 
 def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None, str]]:
@@ -82,6 +92,8 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
             if not message.has_media:
                 yield "assistant", None, _prose(message.text)
             continue
+        # The host may append an inline-file omission note outside the current Matrix tag.
+        has_media = message.has_media or OMITTED_INLINE_FILES_HEADING in message.text
         # The parser falls back to untagged text; only ever call it with a matched tag.
         for match in reversed(list(_MSG_TAG.finditer(message.text))):
             attrs = {key: unescape(value) for key, _, value in _TAG_ATTR.findall(match[1])}
@@ -93,8 +105,10 @@ def _recent_dialogue(ctx: AfterAnswerContext) -> Iterator[tuple[str, str | None,
                 continue
             if not own:
                 body = strip_user_turn_time_prefix(body).rstrip().removesuffix(steer_suffix)
+                if body.partition("\n")[0].endswith(AUDIT_FOLLOW_UP_HEADING):
+                    continue  # A stored hook-dispatch prompt can carry the original requester's ID.
             # MindRoom marks truncated visible history with a trailing ellipsis.
-            text = "" if message.has_media or body.rstrip().endswith("…") else _prose(body)
+            text = "" if has_media or body.rstrip().endswith("…") else _prose(body)
             yield ("assistant" if own else "user"), event_id, text
 
 

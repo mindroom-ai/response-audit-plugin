@@ -23,7 +23,7 @@ from mindroom.plugin_api import AfterAnswerContext
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import is_visible_tool_marker_line
 
-from .audit import AuditSettings, evidence_text, request_for
+from .audit import AUDIT_FOLLOW_UP_HEADING, AuditSettings, evidence_text, request_for
 from .continuation import GUIDANCE, MAX_NUDGES, QUESTION, continuation_request
 from .state import Capture, CaptureKey, captures, claim_attempt, prune
 
@@ -101,7 +101,7 @@ async def begin_audit(ctx: MessageEnrichContext) -> None:
         and origin._human_authored
         and origin.source_kind == MESSAGE_SOURCE_KIND
         and origin.effective_automation_origin is None
-        and not (origin.silent or origin.restrictions.is_restricted or envelope.hook_source or envelope.attachment_ids)
+        and not (origin.silent or origin.restrictions.is_restricted or envelope.hook_source)
         and envelope.body.strip()
     ):
         continuation_source = (envelope.requester_id, source)
@@ -239,7 +239,7 @@ async def audit_response(ctx: AfterResponseContext) -> None:
     # Naming the audited reply in the closing request keeps agents from correcting a newer reply instead.
     opening = _reply_opening(ctx.result.response_text)
     text = (
-        f"@{envelope.agent_name} — response audit flagged the following for review:\n"
+        f"@{envelope.agent_name}{AUDIT_FOLLOW_UP_HEADING}\n"
         + "\n".join(f"- {check.id}: {check.feedback}" for check in findings)
         + f'\nPlease verify these findings in your reply that starts "{opening}" and correct that reply where needed; '
         "later replies are not part of this audit."

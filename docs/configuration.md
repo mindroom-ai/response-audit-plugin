@@ -145,10 +145,12 @@ The ledger is retained until its state directory is removed; it stores no messag
 `premature_stop_agents` is independent of `agents` and uses the same `judgment` and `threshold` settings, not the configurable `checks` list.
 It runs only for a witnessed, direct interactive Matrix reply to a human from an opted-in standalone agent.
 Teams, delegated replies, schedules and other automation, silent or restricted turns, and turns without a captured source are skipped.
+Current-message media and attachment annotations disqualify a turn, but earlier attachments elsewhere in the thread do not disqualify a text-only turn.
 MindRoom calls `turn:after_answer` only for a normal text answer with another request still allowed, and keeps its normal handling of budgets, new input, and goal mode.
 
 The judge gets up to seven recent dialogue entries from the turn's available history, plus the proposed answer once.
 Only attributed requester text and the agent's prose count toward that window; tool calls and results, system prompts, runtime context, compaction summaries, and media are not sent.
+Interrupted replay entries containing retained tool context and this plugin's automated audit corrections are also omitted.
 The plugin strips Matrix tag attributes, host-added timestamps and Steer instructions, and persisted enrichments from the evidence.
 The current requester message must be visible and attributable, but the assignment can be in that message or in earlier dialogue if the requester is following up.
 The plugin does not retrieve older history or clip text to fit.
