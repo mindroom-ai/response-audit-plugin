@@ -18,9 +18,7 @@ from mindroom.judgment.state import (
     build_judgment_request,
 )
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
-from mindroom.matrix.event_info import reply_to_event_id_from_content
-from mindroom.matrix.identity import try_parse_historical_matrix_user_id
-from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback, visible_body_from_content
+from mindroom.matrix.visible_body import visible_body_from_content
 from mindroom.plugin_api import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import strip_visible_tool_markers
@@ -100,14 +98,7 @@ def _text(row: VisibleMessage, *, reply_for: str | None = None) -> str:
     if own:
         text = strip_visible_tool_markers(text)
     if text.lstrip().startswith(">"):
-        if own or not reply_to_event_id_from_content(content):
-            return ""  # Agent prose is authored, not a Matrix reply fallback.
-        header, separator, _ = text.partition("\n")[0].removeprefix("> ").removeprefix("* ").partition("> ")
-        if not (separator and header.startswith("<@") and try_parse_historical_matrix_user_id(header[1:])):
-            return ""  # A Markdown blockquote could be an authored hold, not a Matrix fallback.
-        text = strip_matrix_rich_reply_fallback(text)
-        if text.lstrip().startswith(">"):
-            return ""  # Do not send a malformed fallback or a second quote.
+        return ""  # A leading quote may be a third-party fallback or an authored hold.
     if len(text.encode()) > MAX_REQUEST_BYTES or mentions_attachments(text):
         return ""
     return text.strip()

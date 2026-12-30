@@ -170,21 +170,16 @@ async def test_direct_assignment_at_new_thread_root_needs_no_earlier_history(flo
     assert dialogue(calls) == [("user", TASK + "…"), ("assistant", ANSWER)]
 
 
-@pytest.mark.parametrize("header", [None, "", "* "])
-async def test_requester_reply_excludes_only_a_recognized_fallback(flow, header):
+@pytest.mark.parametrize(("header", "thread_fallback"), [(None, False), ("", False), ("* ", False), ("", True)])
+async def test_requester_leading_quote_is_ineligible_even_with_reply_relation(flow, header, thread_fallback):
     start, answer, read, calls, _, _ = flow
-    body = (
-        QUOTED_BLOCKER if header is None else f"> {header}<{OTHER}> Quoted third-party text.\n> Another line.\n\n{TASK}"
-    )
+    body = QUOTED_BLOCKER if header is None else f"> {header}<{OTHER}> Do not proceed.\n\n{TASK}"
     relation = {"m.in_reply_to": {"event_id": "$earlier"}}
+    if thread_fallback:
+        relation.update(rel_type="m.thread", event_id=THREAD, is_falling_back=True)
     read.return_value = page(row("$request", 10, body, **{"m.relates_to": relation}))
-    result = await judge(start, answer)
-    if header is not None:
-        assert result == hooks.GUIDANCE
-        assert dialogue(calls) == [("user", TASK), ("assistant", ANSWER)]
-    else:
-        assert result is None
-        assert not calls
+    assert await judge(start, answer) is None
+    assert not calls
 
 
 @pytest.mark.usefixtures("alias_config")

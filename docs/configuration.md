@@ -158,7 +158,8 @@ An opaque or edited requester message or a missing, incomplete, regenerated, or 
 So does an unaccounted message from the same agent since the first earlier request, since it could already have resolved the work.
 Thread-summary notices and non-message events do not count, and the proposed answer represents the active reply in place of its pending stream.
 A requester stamp on the agent's reply is accepted only after the local link is verified and only when it matches the requester.
-Other participants' dialogue, known automation, media, quoted replies, and tool traces are not sent.
+Other participants' dialogue, known automation, media, and tool traces are not sent.
+Journal messages with a leading quote are ineligible because a legacy Matrix reply fallback cannot reliably be distinguished from an authored hold.
 A page cursor or known history gap rules out historical evidence, even if the visible pairs are otherwise complete.
 When history does not qualify, only the witnessed current requester message and the proposed answer are used.
 A missing or changed current source, a newer requester message or revision, or pending revision repair skips the check.
