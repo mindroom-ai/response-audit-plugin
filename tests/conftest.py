@@ -95,8 +95,3 @@ def turn(tmp_path, monkeypatch):
     factory = MagicMock(return_value=evaluate)
     monkeypatch.setattr(hooks, "create_judgment_evaluator", factory)
     return start, end, calls, factory
-
-
-@pytest.fixture
-def plugin():
-    return hooks

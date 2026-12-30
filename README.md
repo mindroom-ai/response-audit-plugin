@@ -70,8 +70,9 @@ Set `premature_stop_agents: [bookkeeper]` under the plugin's `settings` to enabl
 Leave `agents` unset if you do not want research or custom checks after delivery.
 
 For example, if an agent answers “Check the sample ledger and fix the incorrect total” with only a progress report, the judge can suggest taking the next safe, already authorized step in the same reply.
-A later “Is it ready?” does not withdraw that assignment and can also trigger the check if the earlier request is in the bounded local window for the same conversation.
+A later “Is it ready?” can trigger the check when the same conversation contains the earlier assignment paired with a verified completed reply from that agent.
 An explicit status-only request, a hold, or a genuine blocker is not a reason to continue.
+The check does not carry an earlier assignment across a missing, unreadable, or cancelled reply that could change its meaning.
 
 The check does not fetch history or inspect model replay, but it sends recent visible requester and agent prose and the proposed answer to your configured judgment provider.
 This can add latency and model cost, including a spare model request even if the agent has no tool calls left.

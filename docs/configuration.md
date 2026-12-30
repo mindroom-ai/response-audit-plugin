@@ -152,13 +152,15 @@ The in-memory source capture shares the existing 128-turn limit and one-hour TTL
 MindRoom offers `turn:after_answer` for normal answers when another model request is allowed; its budget, approval and waiting-input rules still apply.
 
 The plugin reads a page of at most 50 visible events from the current conversation's local projection, without pagination, hydration, network history reads, or fork-parent traversal.
-It uses the current physical requester's text and up to six older dialogue entries through that source, then adds the proposed answer once.
-Earlier entries can include the agent's clean completed replies linked to that requester's messages, but not other participants, automated traffic, media, rich-reply quotes, or tool traces.
-For an edited reply, the text comes from its latest visible revision and the reply target must come from its acknowledged create in the agent's local delivery store.
-A thread fallback or missing local create does not prove a reply target.
-The older assignment can still be visible after a tool-heavy reply because model replay does not set this window.
-A missing or changed source, a newer requester message or revision, or pending revision repair skips the check.
-An opaque requester message or a reported history gap prevents using evidence before it, and a cold or short local projection can miss an earlier assignment.
+It uses the witnessed current requester message and the proposed answer, plus up to six older dialogue entries when they form a complete sequence of linked requester–reply pairs.
+A prior reply must be completed and acknowledged in this agent's local reply store, and its last span must name exactly that requester's logical message and visible revision.
+Regeneration preserves that logical link while answering the edit, so the plugin reads the latest visible prose without using the original delivery or a Matrix thread fallback to prove ownership.
+A requester stamp on the agent's reply is accepted only after the local link is verified and only when it matches the requester.
+Other participants' dialogue, known automation, media, quoted replies, and tool traces are not sent.
+An unpaired or opaque requester message, a cancelled or incomplete relevant reply, overlapping dialogue revisions, or a reported history gap prevents carrying older instructions across it.
+If the paired dialogue cannot fit as a whole, the plugin uses the current request alone rather than keeping an old task and dropping a later hold.
+A missing or changed current source, a newer requester message or revision, or pending revision repair skips the check.
+A cold or short local projection can miss an older assignment, but a tool-heavy model replay does not shrink this local window.
 The plugin rechecks the same local window before acting on a positive judgment, but cannot see events the host has not yet learned about.
 The plugin never clips evidence to fit the native 16 KB request; detected secrets or oversized evidence skip the check.
 Prose can still contain sensitive information, so only opt in where transfer to the configured judgment provider is appropriate.
