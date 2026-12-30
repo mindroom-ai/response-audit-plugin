@@ -25,11 +25,14 @@ Please verify these findings in your reply that starts "Cafe Sol opens at 8 AM o
 
 ## Quick start
 
+If you install MindRoom from PyPI, [MindRoom `2026.11.772`](https://pypi.org/project/mindroom/2026.11.772/) is a verified working version.
+For source checkouts, the minimum is tag `v2026.11.771` (plugin API `1.43`), which is not available on PyPI.
+
 ```bash
 mindroom plugins install response-audit-plugin
 ```
 
-Add to `config.yaml`:
+Add this to `config.yaml`, replacing `research` with an existing agent name if needed:
 
 ```yaml
 judgments:
@@ -43,10 +46,17 @@ plugins:
       judgment: audit
 ```
 
-No agent tools are needed; this plugin is hooks-only. `agents` defaults to `[]`, so nothing is audited until you add agent names.
+No agent tools are needed; this plugin is hooks-only.
+`agents` defaults to `[]`, so nothing is audited until you add agent names.
 
 Update later with `mindroom plugins update response-audit-plugin`.
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+From the directory containing `config.yaml`, check compatibility after a MindRoom or plugin upgrade:
+
+```bash
+mindroom plugins check ./plugins/response-audit-plugin
+```
+
+The check should list four hooks and may warn about internal MindRoom imports; adding `--strict` makes those warnings fail the check.
 
 ## Settings
 
@@ -76,7 +86,7 @@ See [`docs/configuration.md`](docs/configuration.md) for custom checks, backend 
 - **External provider transfer:** Request, reply, tool arguments/results, and shared file names are sent to the configured judgment provider. Secrets matched by MindRoom's redaction rules skip the entire audit rather than sending altered evidence, though redaction is not a general PII filter.
 - **Current-turn scope only:** The judge sees only the audited message, room-scoped shared file names, and instrumented tool calls from that turn — not earlier history, system prompts, memory, provider-native tools, or delegated work. Audits request verification; they do not prove an answer wrong.
 - **Bounded, fail-quiet, best-effort:** Audits are skipped on missing/evicted captures (cap: 128 captures, 1-hour TTL), non-JSON tool results, more than 32 tool calls, inputs over 16 KB, restarts/reloads, timeouts, or backend errors. Follow-ups are not retried on send failure.
-- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` import internal MindRoom helpers outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`), so `mindroom plugins check` warns about them; re-run it after upgrades.
+- **Internal MindRoom imports:** `hooks.py`, `audit.py`, and `state.py` use modules outside `mindroom.plugin_api` (`mindroom.attachments.storage`, `mindroom.config.judgment`, `mindroom.config.judgment_resolution`, `mindroom.hooks`, `mindroom.judgment.*`, `mindroom.tool_system.events`) that may change between MindRoom releases.
 
 See [Evidence and Limits](docs/configuration.md#evidence-and-limits) for full details.
 

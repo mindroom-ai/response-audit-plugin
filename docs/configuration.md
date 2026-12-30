@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-Requires MindRoom `v2026.11.771` or later (plugin API `1.43`).
+See [Quick start](../README.md#quick-start) for a verified PyPI release and the minimum MindRoom source tag.
 
 ## Default Check
 
@@ -166,5 +166,5 @@ uv run --project ../mindroom pre-commit run --all-files
 ```
 
 On NixOS, run these inside the MindRoom `shell.nix` environment.
-CI uses MindRoom's reusable plugin compatibility workflow pinned to `v2026.11.771`.
+CI uses MindRoom's reusable plugin compatibility workflow to check out the host source at `v2026.11.771`, not to install it from PyPI.
 Tests exercise real hook contexts and mock the provider/network boundary; they do not establish live judgment accuracy or a calibrated threshold.
