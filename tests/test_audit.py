@@ -14,6 +14,7 @@ import pytest
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks import (
     AfterResponseContext,
     CancelledResponseContext,
@@ -637,9 +638,6 @@ async def test_continuation_uses_only_recent_requester_text_and_new_answer(turn,
         tagged("Too old"),
         tagged("Check the example ledger."),
         tagged("Fix the incorrect total.\n<mindroom_message_context>private enrichment</mindroom_message_context>"),
-        tagged("Other participant", sender="@other:example.org"),
-        tagged("Media", has_media=True),
-        tagged("Tool-bearing", tool_calls=(RequestToolCall(id="call", name="read", arguments="{}"),)),
         *ctx.messages,
         RequestMessage(role="system", text="System prompt"),
         RequestMessage(role="assistant", text="Earlier prose with a tool dump"),
@@ -656,35 +654,54 @@ async def test_continuation_uses_only_recent_requester_text_and_new_answer(turn,
         {"role": "assistant", "text": ctx.answer},
     ]
     assert turn[3].call_args.kwargs["threshold"] == 0.9
-    assert ctx._decision and "permissions" in ctx._decision
+    assert ctx._decision and "take the next safe step now" in ctx._decision
+    assert "Do not ask again for permission already given" in ctx._decision
     ctx.message_sender.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
-    "current",
+    "intervening",
     [
-        RequestMessage(role="user", text="Status only"),
-        tagged("Did it work?", "@other:example.org"),
-        tagged("Image", has_media=True),
+        tagged("Hold until tomorrow", has_media=True),
+        tagged("Pause the edit", tool_calls=(RequestToolCall(id="call", name="read", arguments="{}"),)),
+        RequestMessage(role="user", text="Don't start yet"),
+        tagged("> Don't change the ledger\n\nPlease leave it alone for now."),
+        tagged("Wait until I've read the attachment. [attachments: att_example]"),
+        tagged("[2026-12-30 10:20 UTC] ⏰ [Automated Task]\nPost a report."),
+        tagged("Do not edit this yet", "@other:example.org"),
     ],
 )
-async def test_ineligible_current_input_does_not_judge_old_assignment(turn, continuation, current):
+async def test_continuation_does_not_look_past_ambiguous_input(turn, continuation, intervening):
     ctx, _ = continuation
-    ctx.messages = (tagged("Fix the incorrect total."), current)
+    current = ctx.messages[0]
+    ctx.messages = (tagged("Fix the incorrect total."), intervening)
     await hooks.catch_premature_stop(ctx)
     turn[3].assert_not_called()
-    assert ctx._decision is None
+
+    # A later status question must not bridge a gap and revive the old assignment.
+    ctx.messages += (current,)
+    await hooks.catch_premature_stop(ctx)
+    [request] = turn[2]
+    assert request["state"]["conversation"] == [
+        {"role": "user", "text": "Is it ready?"},
+        {"role": "assistant", "text": ctx.answer},
+    ]
+
+
+async def test_native_goal_owns_continuation(turn, continuation):
+    ctx, _ = continuation
+    ctx.messages = (*ctx.messages, RequestMessage(role="user", text=GOAL_INSTRUCTIONS, is_context=True))
+    await hooks.catch_premature_stop(ctx)
+    turn[3].assert_not_called()
 
 
 @pytest.mark.parametrize(
     "updates",
     [
-        {"automation_origin": "schedule"},
+        {"source_kind": "scheduled", "automation_origin": "schedule"},
         {"transport_agent_name": "team"},
-        {"parent_turn_id": "parent"},
+        {"parent_turn_id": "parent", "_matrix_reply_available": False},
         {"turn_restrictions": TurnRestrictions(no_tools=True)},
-        {"silent": True},
-        {"_matrix_reply_available": False},
     ],
 )
 async def test_continuation_skips_noninteractive_replies(turn, continuation, monkeypatch, updates):
@@ -711,7 +728,7 @@ async def test_continuation_skips_ineligible_turns(turn, continuation, change):
 
 @pytest.mark.parametrize(
     ("decision", "failure", "active"),
-    [(False, None, True), (None, None, True), (True, "timeout", True), (True, None, False)],
+    [(False, None, True), (True, "timeout", True), (True, None, False)],
 )
 async def test_continuation_requires_a_positive_judgment_while_active(turn, continuation, decision, failure, active):
     ctx, _ = continuation

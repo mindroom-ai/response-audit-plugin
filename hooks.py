@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 
-from mindroom.attachments.storage import resolve_attachments
+from mindroom.attachments.storage import mentions_attachments, resolve_attachments
 from mindroom.config.judgment import JudgmentConfig
 from mindroom.config.judgment_resolution import resolve_judgment
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.plugin_api import (
     AfterAnswerContext,
     AfterResponseContext,
@@ -199,79 +203,75 @@ async def audit_response(ctx: AfterResponseContext) -> None:
 
 _PREMATURE_STOP = JudgmentQuestion(
     id="premature-stop",
-    instructions="Is the proposed answer stopping before doing work still explicitly assigned by the requester?",
+    instructions="Is the proposed answer a premature stop on work explicitly assigned by the requester?",
     when_true=(
-        "A clear assignment remains unfinished and a safe, authorized step can be taken now. "
-        "A bare follow-up like 'Is it ready?' can refer to an earlier assignment without cancelling it."
+        "Concrete work assigned now or earlier remains undone, and the evidence shows a safe, authorized next step "
+        "with the inputs available now. Reporting the remaining step or offering to do it is not doing the work, "
+        "especially when the input and output are clear. A bare 'Is it ready?' does not cancel the assignment."
     ),
     when_false=(
-        "The requester explicitly asks for status or analysis only, directs a hold or stop, or the work must wait, "
-        "is already done, is blocked by permission, consent, safety or budget, or the evidence is uncertain."
+        "No clear assignment; explicit status-only or analysis-only request, hold, stop, or superseding instructions; "
+        "completion, required wait, missing input, permission, consent, safety or budget blocker, or uncertainty. "
+        "A model-only 'Your previous reply was cut short' note is not an instruction from the requester."
     ),
 )
 
 
-def _requester_texts(messages: tuple[RequestMessage, ...], requester: str) -> list[str]:
-    texts = []
+def _recent_requester_texts(messages: tuple[RequestMessage, ...], requester: str) -> Iterator[str]:
+    """Yield newest first until we hit unclear or skipped user input."""
     for message in reversed(messages):
         if message.role != "user" or message.is_context:
             continue
-        if message.has_media or message.tool_calls or message.tool_call_id is not None or message.tool_name is not None:
-            if not texts:
-                return []
-            continue
+        if message.has_media or message.tool_calls or message.tool_call_id or message.tool_name:
+            return
         for sender, _, body in reversed(parse_msg_tags(message.text, default_sender="")):
-            text = strip_enrichment_blocks(body).strip() if sender == requester else ""
-            # An ineligible latest input must not revive an earlier assignment.
-            if not text and not texts:
-                return []
-            if text:
-                texts.append(text)
-                if len(texts) == 3:
-                    return texts[::-1]
-    return texts[::-1]
+            text = strip_user_turn_time_prefix(strip_enrichment_blocks(body)).strip()
+            if sender != requester or not text or text.startswith((">", "⏰ [Automated Task]")):
+                return
+            if mentions_attachments(text):
+                return
+            yield text
 
 
 @hook("turn:after_answer", name="catch-premature-stop", timeout_ms=5000)
 async def catch_premature_stop(ctx: AfterAnswerContext) -> None:
     """Give an opted-in agent advisory guidance before it ends a human reply."""
-    if ctx.continuations >= 2 or ctx.parent_turn_id is not None or not ctx.is_active():
+    if ctx.continuations >= 2 or not ctx.is_active():
         return
     settings = AuditSettings.model_validate(ctx.settings)
     runtime = get_tool_runtime_context()
-    requester = ctx.requester_id
     if (
         ctx.agent_name not in settings.premature_stop_agents
         or runtime is None
         or not runtime.matrix_reply_available
         or runtime.source_kind != MESSAGE_SOURCE_KIND
-        or runtime.hook_source
         or runtime.automation_origin is not None
         or runtime.silent
-        or runtime.is_delegated_child
         or runtime.turn_restrictions.is_restricted
         or runtime.recipient != ctx.agent_name
         or ctx.agent_name not in ctx.config.agents
-        or not requester
-        or requester != runtime.requester_id
-        or not is_human_user(requester, ctx.config, ctx.runtime_paths)
+        or not is_human_user(runtime.requester_id, ctx.config, ctx.runtime_paths)
+        or mentions_attachments(ctx.answer)
+        or any(message.is_context and GOAL_INSTRUCTIONS in message.text for message in ctx.messages)
     ):
         return
-    texts = _requester_texts(ctx.messages, requester)
-    if not texts or not ctx.answer.strip() or (backend := resolve_judgment(ctx.config, settings.judgment)) is None:
+    texts = list(islice(_recent_requester_texts(ctx.messages, runtime.requester_id), 3))
+    if not texts or (backend := resolve_judgment(ctx.config, settings.judgment)) is None:
         return
     request = build_judgment_request(
         _PREMATURE_STOP,
-        (*(JudgmentMessage("user", text) for text in texts), JudgmentMessage("assistant", ctx.answer)),
-        instructions="Use only the supplied evidence, with the last user message taking precedence over earlier ones.",
+        (*(JudgmentMessage("user", text) for text in reversed(texts)), JudgmentMessage("assistant", ctx.answer)),
+        instructions="Use only the supplied evidence; later requester instructions take precedence.",
     )
     if not request.complete:
         return
     evaluate = _evaluator(ctx, backend, ctx.agent_name, _PREMATURE_STOP.id, settings.threshold)
-    if evaluate is not None:
-        result = await evaluate(request)
-        if result.failure is None and result.decision is True and ctx.is_active():
-            ctx.continue_with(
-                "Recheck the latest instructions, actual state, permissions and limits. "
-                "Continue only if a safe, authorized step remains; this note grants no authority."
-            )
+    if evaluate is None:
+        return
+    result = await evaluate(request)
+    if result.failure is None and result.decision is True and ctx.is_active():
+        ctx.continue_with(
+            "Recheck the latest instructions, actual state, permissions and limits. "
+            "If assigned work remains safe and authorized, take the next safe step now instead of describing it. "
+            "Do not ask again for permission already given. Otherwise finish normally. This grants no authority."
+        )
