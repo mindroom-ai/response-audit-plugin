@@ -142,18 +142,21 @@ The ledger is retained until its state directory is removed; it stores no messag
 ## Premature-stop evidence and limits
 
 `premature_stop_agents` defaults to empty and does not enable post-delivery auditing.
-The check uses the same judgment backend, threshold, credential redaction and size limit as the audit, with a five-second hook deadline and no more than two continuation requests per turn.
+The check uses the same judgment backend, threshold, credential redaction and size limit as the audit, with a five-second hook deadline.
+The hook uses MindRoom’s counter to request at most two continuations per model run.
+A model switch can start a fresh run with a fresh counter.
 A bare “Is it ready?” can still refer to an unfinished assignment with a safe, authorized next step available now.
 Describing that step instead of doing it can trigger a nudge.
 It should stay quiet on a status-only or analysis-only request, a hold or stop, waiting, completed work, permission, consent, safety or budget blockers, or uncertainty.
 The nudge is advisory: the agent must recheck the latest instructions, actual state, permissions and limits before taking the next step.
 It can cause an extra model request, and some proposed text may already have streamed.
+MindRoom may still allow a model call after the tool budget is exhausted.
 
 The provider receives the proposed answer and up to three recent requester-tagged model-visible text bodies, with enrichment removed from the user bodies.
 The window stops at unclear input and never includes earlier assistant prose or tool results as separate messages.
 A native goal owns its own continuation when its instructions are visible to the hook.
 This is not verified Matrix provenance: tagged text may include synthetic, relayed or agent-authored content.
-Compaction can hide relevant context.
+Compaction can hide relevant context, and history presented under a different sender can hide earlier assigned work.
 Unseen instructions, tool activity and real-world state can change whether further work is appropriate.
 Redaction is not a general privacy filter, so opt in only where this provider transfer is appropriate.
 
