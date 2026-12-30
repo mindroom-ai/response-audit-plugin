@@ -100,13 +100,10 @@ def _text(row: VisibleMessage, *, reply_for: str | None = None) -> str:
     if own:
         text = strip_visible_tool_markers(text)
     if text.lstrip().startswith(">"):
+        if own or not reply_to_event_id_from_content(content):
+            return ""  # Agent prose is authored, not a Matrix reply fallback.
         header, separator, _ = text.partition("\n")[0].removeprefix("> ").removeprefix("* ").partition("> ")
-        if not (
-            (own or reply_to_event_id_from_content(content))
-            and separator
-            and header.startswith("<@")
-            and try_parse_historical_matrix_user_id(header[1:])
-        ):
+        if not (separator and header.startswith("<@") and try_parse_historical_matrix_user_id(header[1:])):
             return ""  # A Markdown blockquote could be an authored hold, not a Matrix fallback.
         text = strip_matrix_rich_reply_fallback(text)
         if text.lstrip().startswith(">"):

@@ -170,14 +170,16 @@ async def test_direct_assignment_at_new_thread_root_needs_no_earlier_history(flo
     assert dialogue(calls) == [("user", TASK + "…"), ("assistant", ANSWER)]
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-async def test_requester_reply_excludes_only_a_recognized_fallback(flow, fallback):
+@pytest.mark.parametrize("header", [None, "", "* "])
+async def test_requester_reply_excludes_only_a_recognized_fallback(flow, header):
     start, answer, read, calls, _, _ = flow
-    body = f"> <{OTHER}> Quoted third-party text.\n> Another quoted line.\n\n{TASK}" if fallback else QUOTED_BLOCKER
+    body = (
+        QUOTED_BLOCKER if header is None else f"> {header}<{OTHER}> Quoted third-party text.\n> Another line.\n\n{TASK}"
+    )
     relation = {"m.in_reply_to": {"event_id": "$earlier"}}
     read.return_value = page(row("$request", 10, body, **{"m.relates_to": relation}))
     result = await judge(start, answer)
-    if fallback:
+    if header is not None:
         assert result == hooks.GUIDANCE
         assert dialogue(calls) == [("user", TASK), ("assistant", ANSWER)]
     else:
@@ -509,13 +511,12 @@ async def test_stamped_stream_retains_assignment_across_automation_and_tool_heav
     ]
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-async def test_completed_agent_reply_excludes_only_a_recognized_emote_fallback(native, fallback):
+@pytest.mark.parametrize("header", ["", "* "])
+async def test_completed_agent_reply_with_an_authored_quote_is_ineligible(native, header):
     await native.admit(THREAD, 1, TASK, thread=None)
-    body = f"> * <{OTHER}> reacts to the report.\n\nI started checking." if fallback else QUOTED_BLOCKER
+    body = f"🔧 `read` [1]\n\n> {header}<@owner:example.org> Do not proceed.\n\nI identified the incorrect total."
     await native.stream(THREAD, "$bot", 2, body)
-    history = [("user", TASK), ("assistant", "I started checking.")] if fallback else []
-    assert await native.evidence() == [*history, ("user", STATUS), ("assistant", ANSWER)]
+    assert await native.evidence() == [("user", STATUS), ("assistant", ANSWER)]
 
 
 @pytest.mark.usefixtures("alias_config")
